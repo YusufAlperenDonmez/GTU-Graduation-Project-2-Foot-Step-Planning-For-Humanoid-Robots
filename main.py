@@ -19,6 +19,12 @@ from gz.msgs10.image_pb2 import Image as GzImage
 from astar import AStarPlanner
 from dijkstra import DijkstraPlanner
 
+def kill_gazebo_processes():
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/f", "/t", "/im", "gz-sim-main.exe"], capture_output=True, shell=True)
+    else:
+        subprocess.run(["pkill", "-f", "gz sim -s"], capture_output=True)
+
 class GazeboStreamWorker(QThread):
     frame_signal = pyqtSignal(np.ndarray)
 
@@ -176,6 +182,7 @@ class CleanAppDashboard(QWidget):
     def generate_sdf_from_obstacles(self):
         base_dir = os.path.dirname(os.path.abspath(__file__))
         sdf_path = os.path.join(base_dir, "pathfinding_2d.sdf")
+        render_engine = "ogre2" if sys.platform == "darwin" else "ogre"
 
         sdf_content = [
             '<?xml version="1.0" ?>',
@@ -189,7 +196,7 @@ class CleanAppDashboard(QWidget):
             '    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>',
             '    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>',
             '    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">',
-            '      <render_engine>ogre</render_engine>',
+            f'      <render_engine>{render_engine}</render_engine>',
             '    </plugin>',
             '    <light type="directional" name="sun">',
             '      <pose>10 10 20 0 0 0</pose>',
@@ -266,15 +273,21 @@ class CleanAppDashboard(QWidget):
         if self.gz_process is not None:
             return
 
-        subprocess.run(["taskkill", "/f", "/t", "/im", "gz-sim-main.exe"], capture_output=True, shell=True)
+        kill_gazebo_processes()
 
         base_dir = os.path.dirname(os.path.abspath(__file__))
         world_file = os.path.join(base_dir, "pathfinding_2d.sdf")
         
-        self.gz_process = subprocess.Popen(
-            ["gz", "sim", "-s", "-r", world_file], 
-            shell=True
-        )
+        if sys.platform == "win32":
+            self.gz_process = subprocess.Popen(
+                ["gz", "sim", "-s", "-r", world_file],
+                shell=True
+            )
+        else:
+            self.gz_process = subprocess.Popen(
+                ["gz", "sim", "-s", "-r", world_file],
+                start_new_session=True
+            )
 
         self.stream_worker = GazeboStreamWorker()
         self.stream_worker.frame_signal.connect(self.update_frame)
@@ -531,10 +544,14 @@ class CleanAppDashboard(QWidget):
             self.stream_worker.stop()
         if self.gz_process:
             try:
-                subprocess.run(f"taskkill /f /t /pid {self.gz_process.pid}", capture_output=True, shell=True)
+                if sys.platform == "win32":
+                    subprocess.run(f"taskkill /f /t /pid {self.gz_process.pid}", capture_output=True, shell=True)
+                else:
+                    self.gz_process.terminate()
+                    self.gz_process.wait(timeout=5)
             except Exception:
                 pass
-        subprocess.run(["taskkill", "/f", "/t", "/im", "gz-sim-main.exe"], capture_output=True, shell=True)
+        kill_gazebo_processes()
         event.accept()
 
 if __name__ == "__main__":
