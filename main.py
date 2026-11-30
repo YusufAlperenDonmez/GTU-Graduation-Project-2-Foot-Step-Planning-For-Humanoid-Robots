@@ -60,10 +60,12 @@ class PlannerWorker(QThread):
 class GazeboPreview(QObject):
     frame = pyqtSignal(str, QImage)
     status = pyqtSignal(str)
+    unavailable = pyqtSignal()
 
     def __init__(self):
         super().__init__()
         self.temp = TemporaryDirectory(prefix="footstep-world-")
+        self.log_path = Path(self.temp.name) / "gazebo-preview.log"
         self.process = None
         self.node = None
         self.partition = None
@@ -95,21 +97,28 @@ class GazeboPreview(QObject):
                 if not self.node.subscribe(GzImage, CAMERA_TOPIC,
                                            lambda image: self.receive(partition, image)):
                     raise RuntimeError("Gazebo Transport could not subscribe to the camera")
-                self.process = subprocess.Popen(
-                    ["gz", "sim", "-s", "-r", str(world_file)],
-                    env={**os.environ, "GZ_PARTITION": partition},
-                    start_new_session=True,
-                )
+                with self.log_path.open("wb") as log:
+                    self.process = subprocess.Popen(
+                        ["gz", "sim", "-s", "-r", str(world_file)],
+                        env={**os.environ, "GZ_PARTITION": partition},
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
                 self.camera_deadline = monotonic() + 30
                 self.status.emit("Waiting for the Gazebo camera…")
             except (OSError, RuntimeError) as exc:
                 self.stop()
+                self.unavailable.emit()
                 self.status.emit(f"Gazebo preview unavailable: {exc}")
         elif self.process is not None and self.process.poll() is not None:
+            exit_code = self.process.returncode
             self.stop()
-            self.status.emit("Gazebo preview exited. Map geometry is still available.")
+            self.unavailable.emit()
+            self.status.emit(f"Gazebo preview exited ({exit_code}). Showing map geometry.")
         elif not self.frame_received and self.process and monotonic() > self.camera_deadline:
             self.stop()
+            self.unavailable.emit()
             self.status.emit("Gazebo camera did not respond. Showing map geometry.")
         if self.process is None:
             self.timer.stop()
@@ -122,12 +131,18 @@ class GazeboPreview(QObject):
         if not image.isNull():
             self.frame.emit(partition, image.copy())
 
+    def disable(self):
+        self.pending = None
+        self.timer.stop()
+        self.stop()
+
     def stop(self):
         if self.node is not None:
             self.node.unsubscribe(CAMERA_TOPIC)
             self.node = None
         process, self.process = self.process, None
         self.partition = None
+        self.frame_received = False
         if process is not None and process.poll() is None:
             try:
                 os.killpg(process.pid, signal.SIGINT)
@@ -284,6 +299,7 @@ class Dashboard(QWidget):
         self.view = MapView()
         self.view.clicked.connect(self.place)
         self.preview.frame.connect(self.update_camera)
+        self.preview.unavailable.connect(self.clear_camera)
 
         self.setWindowTitle("Footstep Planner · 2D")
         self.resize(1100, 790)
@@ -307,6 +323,11 @@ class Dashboard(QWidget):
             self.scenario.addItem(world.name, world.key)
         self.scenario.currentIndexChanged.connect(self.select_world)
         world_form.addRow("Map", self.scenario)
+        self.map_display = QComboBox()
+        self.map_display.addItem("2D map", False)
+        self.map_display.addItem("Gazebo camera", True)
+        self.map_display.currentIndexChanged.connect(self.change_map_display)
+        world_form.addRow("View", self.map_display)
         self.tool = QComboBox()
         for title, value in (
             ("Inspect", None), ("Place wall", "wall"), ("Place low obstacle", "low"),
@@ -374,8 +395,10 @@ class Dashboard(QWidget):
         self.status = QLabel("Ready")
         self.status.setWordWrap(True)
         self.status.setStyleSheet("font-weight: 600")
-        self.camera_status = QLabel("Starting Gazebo…")
+        self.camera_status = QLabel()
         self.camera_status.setWordWrap(True)
+        self.camera_status.setToolTip(f"Gazebo preview log\n{self.preview.log_path}")
+        self.camera_status.hide()
         self.preview.status.connect(self.camera_status.setText)
         map_column.addWidget(self.status)
         map_column.addWidget(self.camera_status)
@@ -408,9 +431,23 @@ class Dashboard(QWidget):
         self.view.world = world
         self.view.start, self.view.goal = world.start, world.goal
         if reload_camera:
-            self.view.camera = QImage()
-            self.preview.load(world)
+            self.clear_camera()
+            if self.map_display.currentData():
+                self.preview.load(world)
         self.discard_result()
+
+    def change_map_display(self):
+        show_camera = self.map_display.currentData()
+        self.camera_status.setVisible(show_camera)
+        if show_camera:
+            self.preview.load(self.world)
+        else:
+            self.preview.disable()
+            self.clear_camera()
+
+    def clear_camera(self):
+        self.view.camera = QImage()
+        self.view.update()
 
     def place(self, x, y, right_click):
         action = "remove" if right_click else self.tool.currentData()
@@ -452,7 +489,8 @@ class Dashboard(QWidget):
                 self.status.setText(f"Exported {output.name}")
 
     def update_camera(self, partition, image):
-        if partition == self.preview.partition and self.preview.pending is None:
+        if (self.map_display.currentData() and partition == self.preview.partition
+                and self.preview.pending is None):
             if not self.preview.frame_received:
                 self.preview.frame_received = True
                 self.camera_status.setText("Gazebo camera connected")
@@ -578,11 +616,10 @@ class Dashboard(QWidget):
 
     def closeEvent(self, event):
         self.timer.stop()
-        self.preview.timer.stop()
+        self.preview.disable()
         self.cancel_plan()
         if self.worker is not None:
             self.worker.wait()
-        self.preview.stop()
         self.preview.temp.cleanup()
         super().closeEvent(event)
 

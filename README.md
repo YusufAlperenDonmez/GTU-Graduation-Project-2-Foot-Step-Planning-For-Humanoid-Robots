@@ -11,7 +11,7 @@ pixi install --locked
 pixi run python main.py
 ```
 
-Pixi activation configures the Ogre2 search path for the bundled Gazebo installation. The dashboard launches its own Gazebo server and stops it when the app closes. If the camera is unavailable, the map remains visible using the same geometry as the planner.
+The dashboard opens in **2D map** view, which uses a fixed palette when editing and planning. Select **View → Gazebo camera** to open an isolated Gazebo preview of the current world. Pixi activation configures the Ogre2 search path for the bundled installation. The preview stops when you return to the 2D map or close the app. If the camera is unavailable, the dashboard displays the map geometry and reports the issue below the map. Hover over that status for the preview log path.
 
 ## Plan and edit
 
