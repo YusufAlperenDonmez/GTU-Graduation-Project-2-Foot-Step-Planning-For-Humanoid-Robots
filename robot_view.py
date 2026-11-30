@@ -1,7 +1,5 @@
 """Draw the robot's contact poses and torso in the top-down view."""
 
-from math import cos, sin
-
 from PyQt6.QtCore import QRectF, Qt
 from PyQt6.QtGui import QColor, QPen, QPolygonF
 
@@ -27,13 +25,6 @@ def draw_robot(painter, pixel, scale, robot, stance):
         envelope = Box(x, y, length + robot.clearance * 2, width + robot.clearance * 2, yaw)
         polygon(envelope, Qt.BrushStyle.NoBrush, OUTLINE, Qt.PenStyle.DotLine)
     polygon(Box(x, y, length, width, yaw), DARK, OUTLINE)
-
-    head_offset = length * 0.24
-    head = pixel(x + cos(yaw) * head_offset, y + sin(yaw) * head_offset)
-    radius = max(1.4, min(length * 0.17, width * 0.22) * scale)
-    painter.setPen(QPen(DARK, 1))
-    painter.setBrush(OUTLINE)
-    painter.drawEllipse(head, radius, radius)
 
     for foot, left, color, label in ((stance.left, True, LEFT, "L"),
                                      (stance.right, False, RIGHT, "R")):
