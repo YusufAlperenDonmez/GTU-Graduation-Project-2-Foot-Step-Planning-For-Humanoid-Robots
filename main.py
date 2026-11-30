@@ -16,17 +16,19 @@ from uuid import uuid4
 
 from gz.msgs10.image_pb2 import Image as GzImage
 from gz.transport13 import Node, NodeOptions
-from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
+from PyQt6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QImage, QPainter, QPalette, QPen, QPolygonF, QWheelEvent
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
+    QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+    QSpinBox, QToolButton, QVBoxLayout, QWidget,
 )
 
 from footstep import (
     GRID, PLANNERS, ROBOT_PROFILES, STANDARD_ROBOT, FootstepGraph, Robot, Status,
     angle_delta, plan, step_coordinates,
 )
+from map_tools import MAP_TOOLS, map_tool_icon
 from robot_view import LEFT, RIGHT, draw_planned_footprints, draw_robot
 from world import Box, CAMERA_TOPIC, COLORS, Terrain, presets, write_sdf
 
@@ -303,13 +305,14 @@ class Dashboard(QWidget):
         layout = QHBoxLayout(self)
         controls = QWidget()
         side = QVBoxLayout(controls)
-        scroll = QScrollArea()
+        scroll = self.controls_scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(controls)
         scroll.setMinimumWidth(350)
         layout.addWidget(scroll, 2)
         map_column = QVBoxLayout()
         layout.addLayout(map_column, 5)
+        map_column.addLayout(self.make_map_toolbar())
         map_column.addWidget(self.view, 1)
 
         group = QGroupBox("World")
@@ -332,14 +335,6 @@ class Dashboard(QWidget):
         self.footprint_visibility = QCheckBox("Show planned footprints")
         self.footprint_visibility.toggled.connect(self.toggle_footprint_visibility)
         world_form.addRow(self.footprint_visibility)
-        self.tool = QComboBox()
-        for title, value in (
-            ("Inspect", None), ("Place wall", "wall"), ("Place low obstacle", "low"),
-            ("Place stone", "stone"), ("Set start", "start"), ("Set goal", "goal"),
-            ("Remove object", "remove"),
-        ):
-            self.tool.addItem(title, value)
-        world_form.addRow("Map tool", self.tool)
         self.length = self.number(0.30, 0.05, 20, decimals=2)
         self.width = self.number(0.25, 0.05, 20, decimals=2)
         self.yaw = self.number(0, -180, 180, decimals=0)
@@ -415,7 +410,55 @@ class Dashboard(QWidget):
         map_column.addWidget(self.status)
         map_column.addWidget(self.camera_status)
         side.addStretch()
+        for widget in controls.findChildren(QWidget):
+            if isinstance(widget, (QComboBox, QAbstractSpinBox)):
+                widget.installEventFilter(self)
         self.select_world()
+
+    def make_map_toolbar(self):
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(6)
+        self.map_tools = QButtonGroup(self)
+        color = self.palette().color(QPalette.ColorRole.ButtonText)
+        for index, (action, label, tip) in enumerate(MAP_TOOLS):
+            button = QToolButton()
+            button.setCheckable(True)
+            button.setText(label)
+            button.setToolTip(tip)
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            button.setIcon(map_tool_icon(action, color))
+            button.setIconSize(QSize(18, 18))
+            self.map_tools.addButton(button, index)
+            toolbar.addWidget(button)
+        self.map_tools.button(0).setChecked(True)
+        self.map_tools.idClicked.connect(self.select_map_tool)
+        toolbar.addStretch()
+        return toolbar
+
+    def select_map_tool(self, index):
+        inspect = MAP_TOOLS[index][0] == "inspect"
+        self.view.setCursor(Qt.CursorShape.ArrowCursor if inspect else Qt.CursorShape.CrossCursor)
+
+    def eventFilter(self, widget, event):
+        if event.type() == QEvent.Type.Wheel:
+            scroll = self.controls_scroll
+            pixels = event.pixelDelta()
+            if pixels.isNull():
+                viewport = scroll.viewport()
+                position = event.globalPosition()
+                scroll_event = QWheelEvent(
+                    viewport.mapFromGlobal(position), position, pixels, event.angleDelta(),
+                    event.buttons(), event.modifiers(), event.phase(), event.inverted(),
+                    device=event.pointingDevice(),
+                )
+                QApplication.sendEvent(viewport, scroll_event)
+            else:
+                vertical, horizontal = scroll.verticalScrollBar(), scroll.horizontalScrollBar()
+                vertical.setValue(vertical.value() - pixels.y())
+                horizontal.setValue(horizontal.value() - pixels.x())
+            event.accept()
+            return True
+        return super().eventFilter(widget, event)
 
     @staticmethod
     def number(value, lower, upper, decimals):
@@ -463,8 +506,8 @@ class Dashboard(QWidget):
         self.view.update()
 
     def place(self, x, y, right_click):
-        action = "remove" if right_click else self.tool.currentData()
-        if action is None:
+        action = "remove" if right_click else MAP_TOOLS[self.map_tools.checkedId()][0]
+        if action == "inspect":
             return
         if action == "stone" and not self.world.gaps:
             self.status.setText("Use stones in a map with gaps.")
