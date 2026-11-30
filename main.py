@@ -1,561 +1,608 @@
-import sys
+"""PyQt6 dashboard for the 2D footstep planner and Gazebo camera."""
+
+import argparse
+from collections import Counter
+from dataclasses import replace
+from math import cos, radians, sin
 import os
+from pathlib import Path
+import signal
 import subprocess
-import time
-import numpy as np
-import cv2
-import math
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic
+from uuid import uuid4
 
-from PyQt6.QtWidgets import (
-    QApplication, QWidget, QVBoxLayout, QLabel, 
-    QPushButton, QComboBox, QFormLayout, QHBoxLayout, QLineEdit, QGroupBox, QCheckBox
-)
-from PyQt6.QtCore import QThread, pyqtSignal, Qt
-from PyQt6.QtGui import QImage, QPixmap
-
-from gz.transport13 import Node
 from gz.msgs10.image_pb2 import Image as GzImage
+from gz.transport13 import Node, NodeOptions
+from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
+from PyQt6.QtWidgets import (
+    QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+    QHBoxLayout, QLabel, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+)
 
-from astar import AStarPlanner
-from dijkstra import DijkstraPlanner
+from footstep import GRID, PLANNERS, Robot, Status, plan, stance_pose
+from world import Box, CAMERA_TOPIC, COLORS, Terrain, presets, write_sdf
 
-def kill_gazebo_processes():
-    if sys.platform == "win32":
-        subprocess.run(["taskkill", "/f", "/t", "/im", "gz-sim-main.exe"], capture_output=True, shell=True)
-    else:
-        subprocess.run(["pkill", "-f", "gz sim -s"], capture_output=True)
 
-class GazeboStreamWorker(QThread):
-    frame_signal = pyqtSignal(np.ndarray)
+ROBOT_FIELDS = {
+    "foot_length": "Foot length (m)", "foot_width": "Foot width (m)",
+    "forward": "Forward reach (m)", "backward": "Backward reach (m)",
+    "min_width": "Min step width (m)", "max_width": "Max step width (m)",
+    "max_turn": "Max step turn (°)", "body_length": "Body length (m)",
+    "body_width": "Body width (m)", "clearance": "Wall / landing clearance (m)",
+}
+FRONTIER = QColor("#efbd60")
+EXPANDED = QColor("#78a5e0")
+CURRENT = QColor("#fcf8e8")
+LEFT = QColor("#3ecbc2")
+RIGHT = QColor("#f08075")
+
+
+class PlannerWorker(QThread):
+    finished_plan = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, world, robot, start, goal, algorithm, budget):
+        super().__init__()
+        self.parameters = world, robot, start, goal, algorithm, budget
+        self.stop = Event()
+
+    def run(self):
+        try:
+            self.finished_plan.emit(plan(*self.parameters, cancelled=self.stop.is_set))
+        except (ValueError, RuntimeError) as exc:
+            self.failed.emit(str(exc))
+
+
+class GazeboPreview(QObject):
+    frame = pyqtSignal(str, QImage)
+    status = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
-        self.running = True
-        self.node = Node()
-        self.node.subscribe(GzImage, "/simulator/camera/image", self.cb)
+        self.temp = TemporaryDirectory(prefix="footstep-world-")
+        self.process = None
+        self.node = None
+        self.partition = None
+        self.pending = None
+        self.frame_received = False
+        self.camera_deadline = 0
+        self.timer = QTimer(self, interval=250)
+        self.timer.timeout.connect(self.refresh)
 
-    def cb(self, msg):
-        try:
-            dtype = np.uint8
-            img = np.frombuffer(msg.data, dtype=dtype)
-            channels = 3 if len(msg.data) == msg.height * msg.width * 3 else 1
-            img = img.reshape((msg.height, msg.width, channels))
-            if channels == 3:
-                img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-            self.frame_signal.emit(img)
-        except Exception:
-            pass
+    def load(self, world):
+        self.pending = world
+        if not self.timer.isActive():
+            self.timer.start()
+        self.status.emit("Updating Gazebo…")
+
+    def refresh(self):
+        if self.pending is not None:
+            self.stop()
+            world, self.pending = self.pending, None
+            try:
+                world_file = Path(self.temp.name) / "preview.sdf"
+                write_sdf(world, world_file)
+                partition = f"footstep_{uuid4().hex}"
+                options = NodeOptions()
+                options.partition = partition
+                self.node = Node(options)
+                self.partition = partition
+                self.frame_received = False
+                if not self.node.subscribe(GzImage, CAMERA_TOPIC,
+                                           lambda image: self.receive(partition, image)):
+                    raise RuntimeError("Gazebo Transport could not subscribe to the camera")
+                self.process = subprocess.Popen(
+                    ["gz", "sim", "-s", "-r", str(world_file)],
+                    env={**os.environ, "GZ_PARTITION": partition},
+                    start_new_session=True,
+                )
+                self.camera_deadline = monotonic() + 30
+                self.status.emit("Waiting for the Gazebo camera…")
+            except (OSError, RuntimeError) as exc:
+                self.stop()
+                self.status.emit(f"Gazebo preview unavailable: {exc}")
+        elif self.process is not None and self.process.poll() is not None:
+            self.stop()
+            self.status.emit("Gazebo preview exited. Map geometry is still available.")
+        elif not self.frame_received and self.process and monotonic() > self.camera_deadline:
+            self.stop()
+            self.status.emit("Gazebo camera did not respond. Showing map geometry.")
+        if self.process is None:
+            self.timer.stop()
+
+    def receive(self, partition, message):
+        if message.step < message.width * 3 or len(message.data) < message.step * message.height:
+            return
+        image = QImage(message.data, message.width, message.height, message.step,
+                       QImage.Format.Format_RGB888)
+        if not image.isNull():
+            self.frame.emit(partition, image.copy())
 
     def stop(self):
-        self.running = False
-        self.quit()
-        self.wait()
+        if self.node is not None:
+            self.node.unsubscribe(CAMERA_TOPIC)
+            self.node = None
+        process, self.process = self.process, None
+        self.partition = None
+        if process is not None and process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGINT)
+                process.wait(timeout=0.35)
+            except ProcessLookupError:
+                process.wait()
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
 
-class CleanAppDashboard(QWidget):
+
+class MapView(QWidget):
+    clicked = pyqtSignal(float, float, bool)
+
     def __init__(self):
         super().__init__()
-        self.grid_size = 20.0
-        self.show_auras = False
+        self.setMinimumSize(500, 500)
+        self.camera = QImage()
+        self.world = None
+        self.robot = Robot()
+        self.start = None
+        self.goal = None
+        self.frontier = set()
+        self.frontier_cells = Counter()
+        self.expanded_cells = set()
+        self.current = None
+        self.plan = ()
+        self.shown = 0
 
-        self.setWindowTitle(f"Pathfinding Simulation & Control Panel ({int(self.grid_size)}x{int(self.grid_size)} Grid)")
-        self.resize(1150, 720)
+    def square(self):
+        edge = min(self.width(), self.height()) - 22
+        return QRectF((self.width() - edge) / 2, (self.height() - edge) / 2, edge, edge)
 
-        main_layout = QHBoxLayout(self)
+    def mousePressEvent(self, event):
+        rect = self.square()
+        if self.world and rect.contains(event.position()):
+            point = event.position()
+            x = (point.x() - rect.left()) / rect.width() * self.world.size
+            y = (rect.bottom() - point.y()) / rect.height() * self.world.size
+            if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+                self.clicked.emit(x, y, event.button() == Qt.MouseButton.RightButton)
 
-        # --- LEFT PANEL: Controls & Parameters ---
-        control_group = QGroupBox("Configuration & Controls")
-        control_layout = QVBoxLayout(control_group)
-        form_layout = QFormLayout()
+    def reset_search(self):
+        self.frontier.clear()
+        self.frontier_cells.clear()
+        self.expanded_cells.clear()
+        self.current = None
+        self.plan = ()
+        self.shown = 0
 
-        self.algo_combo = QComboBox()
-        self.algo_combo.addItems(["A* Algorithm", "Dijkstra"])
-        form_layout.addRow("Algorithm:", self.algo_combo)
+    def show_expansion(self, expansion):
+        state = expansion.stance
+        cell = (state.support.i, state.support.j)
+        if state in self.frontier:
+            self.frontier.remove(state)
+            self.frontier_cells[cell] -= 1
+            if not self.frontier_cells[cell]:
+                del self.frontier_cells[cell]
+        self.expanded_cells.add(cell)
+        for child in expansion.discovered:
+            self.frontier.add(child)
+            self.frontier_cells[(child.support.i, child.support.j)] += 1
+        self.current = state.support
 
-        self.start_x = QLineEdit("2.0")
-        self.start_y = QLineEdit("2.0")
-        form_layout.addRow("Start X:", self.start_x)
-        form_layout.addRow("Start Y:", self.start_y)
-
-        self.goal_x = QLineEdit("18.0")
-        self.goal_y = QLineEdit("18.0")
-        form_layout.addRow("Goal X:", self.goal_x)
-        form_layout.addRow("Goal Y:", self.goal_y)
-
-        self.chk_auras = QCheckBox("Show Obstacle Safety Auras")
-        self.chk_auras.setChecked(False)
-        self.chk_auras.toggled.connect(self.toggle_auras)
-        form_layout.addRow("Overlay:", self.chk_auras)
-
-        control_layout.addLayout(form_layout)
-
-        btn_layout_top = QHBoxLayout()
-        self.btn_run = QPushButton("Run Simulation")
-        self.btn_run.setStyleSheet("background-color: #2E7D32; color: white; font-weight: bold; padding: 10px;")
-        self.btn_run.clicked.connect(self.start_simulation)
-        btn_layout_top.addWidget(self.btn_run)
-
-        self.btn_check = QPushButton("Check Positions")
-        self.btn_check.setStyleSheet("background-color: #0277BD; color: white; font-weight: bold; padding: 10px;")
-        self.btn_check.clicked.connect(self.check_positions)
-        btn_layout_top.addWidget(self.btn_check)
-        control_layout.addLayout(btn_layout_top)
-
-        self.btn_clear = QPushButton("Clear Path / Reset")
-        self.btn_clear.setStyleSheet("background-color: #C62828; color: white; font-weight: bold; padding: 10px;")
-        self.btn_clear.clicked.connect(self.clear_map)
-        control_layout.addWidget(self.btn_clear)
-
-        self.status_label = QLabel("Status: Map loaded on startup. Ready.")
-        control_layout.addWidget(self.status_label)
-        
-        self.runtime_label = QLabel("Runtime: -- ms")
-        self.runtime_label.setStyleSheet("font-weight: bold; color: #0277BD; font-size: 13px; margin-top: 5px;")
-        control_layout.addWidget(self.runtime_label)
-        
-        control_layout.addStretch()
-
-        main_layout.addWidget(control_group, stretch=1)
-
-        # --- RIGHT PANEL: Simulation View Canvas ---
-        view_group = QGroupBox(f"Simulation View ({int(self.grid_size)}x{int(self.grid_size)} Grid)")
-        view_layout = QVBoxLayout(view_group)
-        
-        self.video_label = QLabel("Loading Gazebo Map...")
-        self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.video_label.setStyleSheet("background-color: #111111; color: #888888; font-size: 14px;")
-        self.video_label.setFixedSize(640, 640)
-        
-        view_layout.addWidget(self.video_label, alignment=Qt.AlignmentFlag.AlignCenter)
-        main_layout.addWidget(view_group, stretch=2)
-
-        self.gz_process = None
-        self.stream_worker = None
-        
-        self.explored_nodes = []
-        self.calculated_path = []
-        self.explore_index = 0
-        self.path_anim_index = 0
-        self.is_exploring = False
-        self.execution_time_ms = 0.0
-
-        self.obstacles = self.load_obstacles_from_file()
-        self.generate_sdf_from_obstacles()
-        self.launch_preview_gazebo()
-
-    def toggle_auras(self, checked):
-        self.show_auras = checked
-
-    def load_obstacles_from_file(self):
-        obstacles = []
-        file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "obstacles.txt")
-        if not os.path.exists(file_path):
-            file_path = r"C:\Simulator\obstacles.txt"
-
-        if not os.path.exists(file_path):
-            return obstacles
-
-        try:
-            with open(file_path, "r") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    parts = [p.strip() for p in line.split(",")]
-                    nums = []
-                    for p in parts:
-                        try:
-                            nums.append(float(p))
-                        except ValueError:
-                            pass
-                    if len(nums) >= 5:
-                        cx, cy, sx, sy, yaw = nums[:5]
-                        obstacles.append({
-                            'cx': cx, 'cy': cy,
-                            'sx': sx, 'sy': sy,
-                            'yaw': yaw
-                        })
-        except Exception as e:
-            print(f"[Error] Failed to parse obstacles.txt: {e}")
-        
-        return obstacles
-
-    def generate_sdf_from_obstacles(self):
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        sdf_path = os.path.join(base_dir, "pathfinding_2d.sdf")
-        render_engine = "ogre2" if sys.platform == "darwin" else "ogre"
-
-        sdf_content = [
-            '<?xml version="1.0" ?>',
-            '<sdf version="1.6">',
-            '  <world name="pathfinding_2d">',
-            '    <physics name="1ms" type="ignored">',
-            '      <max_step_size>0.001</max_step_size>',
-            '      <real_time_factor>1.0</real_time_factor>',
-            '    </physics>',
-            '    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>',
-            '    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>',
-            '    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>',
-            '    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">',
-            f'      <render_engine>{render_engine}</render_engine>',
-            '    </plugin>',
-            '    <light type="directional" name="sun">',
-            '      <pose>10 10 20 0 0 0</pose>',
-            '      <diffuse>0.8 0.8 0.8 1</diffuse>',
-            '      <specular>0.2 0.2 0.2 1</specular>',
-            '      <direction>-0.5 0.1 -0.9</direction>',
-            '      <cast_shadows>true</cast_shadows>',
-            '    </light>',
-            '    <model name="ground_plane">',
-            '      <static>true</static>',
-            '      <pose>10 10 0 0 0 0</pose>',
-            '      <link name="link">',
-            '        <collision name="collision"><geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry></collision>',
-            '        <visual name="visual"><geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry>',
-            '          <material><ambient>0.6 0.6 0.6 1</ambient><diffuse>0.6 0.6 0.6 1</diffuse></material>',
-            '        </visual>',
-            '      </link>',
-            '    </model>'
-        ]
-
-        colors = [
-            "0.9 0.2 0.2 1", "0.2 0.5 0.9 1", "0.9 0.6 0.1 1",
-            "0.5 0.2 0.8 1", "0.2 0.8 0.8 1", "0.8 0.2 0.8 1",
-            "0.8 0.5 0.2 1", "0.2 0.8 0.3 1", "0.3 0.7 0.9 1",
-            "0.9 0.4 0.6 1", "0.4 0.8 0.2 1", "0.8 0.3 0.3 1"
-        ]
-
-        for idx, obs in enumerate(self.obstacles):
-            cx, cy, sx, sy, yaw = obs['cx'], obs['cy'], obs['sx'], obs['sy'], obs['yaw']
-            color = colors[idx % len(colors)]
-            
-            obstacle_xml = f"""
-    <model name="obstacle_{idx+1}">
-      <pose>{cx} {cy} 0.05 0 0 {yaw}</pose>
-      <link name="link">
-        <collision name="collision"><geometry><box><size>{sx} {sy} 0.1</size></box></geometry></collision>
-        <visual name="visual">
-          <geometry><box><size>{sx} {sy} 0.1</size></box></geometry>
-          <material><ambient>{color}</ambient><diffuse>{color}</diffuse><emissive>{color}</emissive></material>
-        </visual>
-      </link>
-    </model>"""
-            sdf_content.append(obstacle_xml)
-
-        sdf_content.append("""
-    <model name="overhead_camera">
-      <static>true</static>
-      <pose>10.0 10.0 20.0 0 1.57079632679 1.57079632679</pose>
-      <link name="link">
-        <sensor name="camera" type="camera">
-          <camera>
-            <horizontal_fov>0.927295218</horizontal_fov>
-            <image><width>640</width><height>640</height></image>
-            <clip><near>0.1</near><far>100</far></clip>
-          </camera>
-          <always_on>1</always_on>
-          <update_rate>30</update_rate>
-          <visualize>true</visualize>
-          <topic>simulator/camera/image</topic>
-        </sensor>
-      </link>
-    </model>
-  </world>
-</sdf>""")
-
-        try:
-            with open(sdf_path, "w") as f:
-                f.write("\n".join(sdf_content))
-            print(f"[Success] Generated pathfinding_2d.sdf with {len(self.obstacles)} obstacles from obstacles.txt")
-        except Exception as e:
-            print(f"[Error] Failed to generate pathfinding_2d.sdf: {e}")
-
-    def launch_preview_gazebo(self):
-        if self.gz_process is not None:
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#142325"))
+        if not self.world:
             return
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = self.square()
+        painter.setClipRect(rect)
+        scale = rect.width() / self.world.size
 
-        kill_gazebo_processes()
+        def pixel(x, y):
+            return QPointF(rect.left() + x * scale, rect.bottom() - y * scale)
 
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        world_file = os.path.join(base_dir, "pathfinding_2d.sdf")
-        
-        if sys.platform == "win32":
-            self.gz_process = subprocess.Popen(
-                ["gz", "sim", "-s", "-r", world_file],
-                shell=True
-            )
+        def draw_box(box, color):
+            painter.setPen(QPen(color.lighter(125), 1))
+            painter.setBrush(color)
+            painter.drawPolygon(QPolygonF([pixel(*point) for point in box.corners()]))
+
+        if self.camera.isNull():
+            painter.fillRect(rect, QColor("#26383a" if self.world.gaps else "#718481"))
+            for terrain in self.world.objects:
+                b, g, r = COLORS[terrain.kind][1]
+                draw_box(terrain.box, QColor(r, g, b))
         else:
-            self.gz_process = subprocess.Popen(
-                ["gz", "sim", "-s", "-r", world_file],
-                start_new_session=True
+            painter.drawImage(rect, self.camera)
+
+        grid_step = GRID if self.world.size <= 5 else 2
+        for i in range(1, int(self.world.size / grid_step) + 1):
+            coordinate = i * grid_step
+            alpha = 50 if self.world.size > 5 or i % 5 == 0 else 18
+            painter.setPen(QPen(QColor(224, 240, 239, alpha), 1))
+            painter.drawLine(pixel(coordinate, 0), pixel(coordinate, self.world.size))
+            painter.drawLine(pixel(0, coordinate), pixel(self.world.size, coordinate))
+
+        for cells, color in ((self.expanded_cells, EXPANDED), (self.frontier_cells, FRONTIER)):
+            painter.setPen(QPen(color, 2, cap=Qt.PenCapStyle.RoundCap))
+            if cells:
+                painter.drawPoints(QPolygonF([pixel(i * GRID, j * GRID) for i, j in cells]))
+        if self.current:
+            painter.setPen(QPen(CURRENT, 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(pixel(self.current.x, self.current.y), 5, 5)
+
+        if self.shown:
+            displayed = self.plan[:self.shown]
+            for index, state in enumerate(displayed):
+                feet = ((state.left, True), (state.right, False)) if index == 0 else (
+                    (state.support, state.support_left),
+                )
+                for foot, left in feet:
+                    color = QColor(LEFT if left else RIGHT)
+                    if index + 1 != len(displayed):
+                        color.setAlpha(160)
+                    draw_box(Box(foot.x, foot.y, self.robot.foot_length,
+                                 self.robot.foot_width, foot.yaw), color)
+            x, y, yaw = stance_pose(displayed[-1])
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(CURRENT, 1, Qt.PenStyle.DashLine))
+            body = Box(x, y, self.robot.body_length, self.robot.body_width, yaw)
+            painter.drawPolygon(QPolygonF([pixel(*point) for point in body.corners()]))
+
+        for pose, color, label in ((self.start, LEFT, "S"), (self.goal, RIGHT, "G")):
+            if pose is not None:
+                x, y, yaw = pose
+                p = pixel(x, y)
+                painter.setPen(QPen(color, 2))
+                painter.drawLine(p, p + QPointF(16 * cos(yaw), -16 * sin(yaw)))
+                painter.setBrush(QColor("#142325"))
+                painter.drawEllipse(p, 7, 7)
+                painter.drawText(QRectF(p.x() - 7, p.y() - 7, 14, 14),
+                                 Qt.AlignmentFlag.AlignCenter, label)
+
+
+class Dashboard(QWidget):
+    def __init__(self, worlds):
+        super().__init__()
+        self.worlds = worlds
+        self.edited = {world.key: world for world in worlds}
+        self.world = worlds[0]
+        self.worker = None
+        self.result = None
+        self.index = 0
+        self.timer = QTimer(self, interval=75)
+        self.timer.timeout.connect(self.advance_auto)
+        self.preview = GazeboPreview()
+        self.preview.setParent(self)
+        self.view = MapView()
+        self.view.clicked.connect(self.place)
+        self.preview.frame.connect(self.update_camera)
+
+        self.setWindowTitle("Footstep Planner · 2D")
+        self.resize(1100, 790)
+        layout = QHBoxLayout(self)
+        controls = QWidget()
+        side = QVBoxLayout(controls)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(controls)
+        scroll.setMinimumWidth(335)
+        layout.addWidget(scroll, 2)
+        map_column = QVBoxLayout()
+        layout.addLayout(map_column, 5)
+        map_column.addWidget(self.view, 1)
+
+        group = QGroupBox("World")
+        side.addWidget(group)
+        world_form = QFormLayout(group)
+        self.scenario = QComboBox()
+        for world in worlds:
+            self.scenario.addItem(world.name, world.key)
+        self.scenario.currentIndexChanged.connect(self.select_world)
+        world_form.addRow("Map", self.scenario)
+        self.tool = QComboBox()
+        for title, value in (
+            ("Inspect", None), ("Place wall", "wall"), ("Place low obstacle", "low"),
+            ("Place stone", "stone"), ("Set start", "start"), ("Set goal", "goal"),
+            ("Remove object", "remove"),
+        ):
+            self.tool.addItem(title, value)
+        world_form.addRow("Map tool", self.tool)
+        self.length = self.number(0.30, 0.05, 20, decimals=2)
+        self.width = self.number(0.25, 0.05, 20, decimals=2)
+        self.yaw = self.number(0, -180, 180, decimals=0)
+        world_form.addRow("Object length (m)", self.length)
+        world_form.addRow("Object width (m)", self.width)
+        world_form.addRow("Object angle (°)", self.yaw)
+        reset = self.button("Reset map", self.reset_world)
+        export = self.button("Export Gazebo SDF…", self.export)
+        world_form.addRow(reset, export)
+
+        group = QGroupBox("Robot geometry")
+        side.addWidget(group)
+        inputs = QFormLayout(group)
+        robot = Robot()
+        self.robot_inputs = {}
+        for key, title in ROBOT_FIELDS.items():
+            limit = 90 if key == "max_turn" else 20
+            value = self.number(getattr(robot, key), 0, limit, decimals=0 if key == "max_turn" else 3)
+            value.valueChanged.connect(self.discard_result)
+            if key == "max_turn":
+                value.setToolTip("Heading choices are spaced 30° apart.")
+            self.robot_inputs[key] = value
+            inputs.addRow(title, value)
+
+        group = QGroupBox("Search")
+        side.insertWidget(1, group)
+        search = QFormLayout(group)
+        self.algorithm = QComboBox()
+        self.algorithm.addItems(PLANNERS)
+        self.algorithm.currentIndexChanged.connect(self.discard_result)
+        search.addRow("Algorithm", self.algorithm)
+        self.budget = QSpinBox()
+        self.budget.setRange(1, 500000)
+        self.budget.setValue(120000)
+        self.budget.valueChanged.connect(self.discard_result)
+        search.addRow("Expansion budget", self.budget)
+        self.run_button = self.button("Plan footsteps", self.run_plan)
+        self.cancel = self.button("Cancel", self.cancel_plan)
+        self.cancel.setEnabled(False)
+        search.addRow(self.run_button, self.cancel)
+        self.mode = QComboBox()
+        self.mode.addItems(("Search expansions", "Footstep plan"))
+        self.mode.currentIndexChanged.connect(self.rewind)
+        search.addRow("Playback", self.mode)
+        self.play = self.button("Play", self.toggle_play)
+        self.step = self.button("Step", self.advance)
+        self.restart = self.button("Restart", self.rewind)
+        search.addRow(self.play, self.step)
+        search.addRow(self.restart)
+        self.cursor = QLabel()
+        search.addRow(self.cursor)
+        self.legend = QLabel('● <font color="#bf8126">Frontier</font> · '
+                             '<font color="#477bb6">Expanded</font> · Current ring<br>'
+                             '<font color="#147f7a">Left foot</font> · '
+                             '<font color="#b94035">Right foot</font>')
+        search.addRow(self.legend)
+        self.status = QLabel("Ready")
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet("font-weight: 600")
+        self.camera_status = QLabel("Starting Gazebo…")
+        self.camera_status.setWordWrap(True)
+        self.preview.status.connect(self.camera_status.setText)
+        map_column.addWidget(self.status)
+        map_column.addWidget(self.camera_status)
+        side.addStretch()
+        self.select_world()
+
+    @staticmethod
+    def number(value, lower, upper, decimals):
+        widget = QDoubleSpinBox()
+        widget.setDecimals(decimals)
+        widget.setRange(lower, upper)
+        widget.setSingleStep(1 if decimals == 0 else 0.01)
+        widget.setValue(value)
+        return widget
+
+    @staticmethod
+    def button(text, handler):
+        button = QPushButton(text)
+        button.clicked.connect(handler)
+        return button
+
+    def select_world(self):
+        self.show_world(self.edited[self.scenario.currentData()])
+
+    def reset_world(self):
+        self.show_world(self.worlds[self.scenario.currentIndex()])
+
+    def show_world(self, world, reload_camera=True):
+        self.edited[world.key] = self.world = world
+        self.view.world = world
+        self.view.start, self.view.goal = world.start, world.goal
+        if reload_camera:
+            self.view.camera = QImage()
+            self.preview.load(world)
+        self.discard_result()
+
+    def place(self, x, y, right_click):
+        action = "remove" if right_click else self.tool.currentData()
+        if action is None:
+            return
+        if action == "stone" and not self.world.gaps:
+            self.status.setText("Use stones in a map with gaps.")
+            return
+        if action != "remove":
+            x = round(x / GRID) * GRID
+            y = round(y / GRID) * GRID
+        yaw = radians(self.yaw.value())
+        if action in ("start", "goal"):
+            self.show_world(replace(self.world, **{action: (x, y, yaw)}), reload_camera=False)
+            return
+        try:
+            updated = self.world.without_object_at(x, y) if action == "remove" else (
+                self.world.with_object(Terrain(action, Box(x, y, self.length.value(),
+                                                           self.width.value(), yaw)))
             )
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        if updated != self.world:
+            self.show_world(updated)
 
-        self.stream_worker = GazeboStreamWorker()
-        self.stream_worker.frame_signal.connect(self.update_frame)
-        self.stream_worker.start()
-
-    def is_point_colliding(self, pt):
-        x, y = pt
-        margin = 0.25
-
-        for obs in self.obstacles:
-            cx, cy = obs['cx'], obs['cy']
-            half_w = (obs['sx'] / 2.0) + margin
-            half_h = (obs['sy'] / 2.0) + margin
-            yaw = obs['yaw']
-
-            dx = x - cx
-            dy = y - cy
-
-            if yaw != 0.0:
-                cos_y = math.cos(-yaw)
-                sin_y = math.sin(-yaw)
-                local_x = dx * cos_y - dy * sin_y
-                local_y = dx * sin_y + dy * cos_y
+    def export(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export Gazebo world", f"{self.world.key}.sdf",
+                                              "Gazebo world (*.sdf)")
+        if path:
+            output = Path(path)
+            if output.suffix.lower() != ".sdf":
+                output = output.with_name(output.name + ".sdf")
+            try:
+                write_sdf(self.world, output)
+            except OSError as exc:
+                self.status.setText(f"Export failed: {exc}")
             else:
-                local_x = dx
-                local_y = dy
+                self.status.setText(f"Exported {output.name}")
 
-            if (-half_w <= local_x <= half_w) and (-half_h <= local_y <= half_h):
-                return True
+    def update_camera(self, partition, image):
+        if partition == self.preview.partition and self.preview.pending is None:
+            if not self.preview.frame_received:
+                self.preview.frame_received = True
+                self.camera_status.setText("Gazebo camera connected")
+            self.view.camera = image
+            self.view.update()
 
-        return False
+    def discard_result(self):
+        self.cancel_plan()
+        self.result = None
+        self.status.setText("Ready")
+        self.rewind()
 
-    def check_positions(self):
-        try:
-            sx = float(self.start_x.text())
-            sy = float(self.start_y.text())
-            gx = float(self.goal_x.text())
-            gy = float(self.goal_y.text())
-        except ValueError:
-            self.status_label.setText("Status: Error - Invalid coordinate format!")
+    def run_plan(self):
+        if self.worker is not None:
             return
+        try:
+            robot = Robot(**{key: widget.value() for key, widget in self.robot_inputs.items()})
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        self.result = None
+        self.rewind()
+        self.view.robot = robot
+        self.status.setText("Planning footstep sequence…")
+        self.worker = PlannerWorker(self.world, robot, self.world.start, self.world.goal,
+                                   self.algorithm.currentText(), self.budget.value())
+        self.worker.finished_plan.connect(self.receive_plan)
+        self.worker.failed.connect(self.plan_failed)
+        self.worker.finished.connect(self.worker_finished)
+        self.run_button.setEnabled(False)
+        self.cancel.setEnabled(True)
+        self.worker.start()
 
-        start_inside = self.is_point_colliding((sx, sy))
-        goal_inside = self.is_point_colliding((gx, gy))
+    def cancel_plan(self):
+        if self.worker is not None:
+            self.worker.stop.set()
 
-        msg_parts = []
-        if start_inside:
-            msg_parts.append("⚠️ START is INSIDE an obstacle or aura!")
+    def worker_finished(self):
+        self.worker.deleteLater()
+        self.worker = None
+        self.run_button.setEnabled(True)
+        self.cancel.setEnabled(False)
+
+    def plan_failed(self, message):
+        if not self.worker.stop.is_set():
+            self.status.setText(message)
+
+    def receive_plan(self, result):
+        if self.worker.stop.is_set() and result.status is not Status.CANCELLED:
+            return
+        if result.status is Status.CANCELLED:
+            if self.status.text().startswith("Planning"):
+                self.status.setText(result.status.value)
+            return
+        self.result = result
+        summary = f"{result.status.value} · {result.milliseconds:.1f} ms · {result.expanded:,} expanded"
+        if result.cost is not None:
+            summary += f" · {len(result.path) - 1} steps · cost {result.cost:.3f}"
+        self.status.setText(summary)
+        if not result.trace and result.path:
+            self.mode.setCurrentIndex(1)
+        self.rewind()
+
+    def total(self):
+        if self.result is None:
+            return 0
+        return len(self.result.trace) if self.mode.currentIndex() == 0 else len(self.result.path)
+
+    def rewind(self):
+        self.timer.stop()
+        self.index = 0
+        self.view.reset_search()
+        if self.result is not None:
+            if self.mode.currentIndex() == 1:
+                self.view.plan = self.result.path
+                self.view.shown = min(1, len(self.view.plan))
+                self.index = self.view.shown
+            else:
+                self.view.frontier.update(self.result.starts)
+                self.view.frontier_cells.update((state.support.i, state.support.j)
+                                                for state in self.result.starts)
+        self.refresh_playback()
+
+    def refresh_playback(self):
+        has_more = self.index < self.total()
+        self.play.setEnabled(has_more)
+        self.step.setEnabled(has_more)
+        self.restart.setEnabled(bool(self.total()))
+        if self.mode.currentIndex() == 0:
+            self.cursor.setText(f"Expansion {self.index:,} / {self.total():,}")
         else:
-            msg_parts.append("✅ START is safe.")
+            self.cursor.setText(f"Step {max(0, self.index - 1):,} / {max(0, self.total() - 1):,}")
+        self.play.setText("Pause" if self.timer.isActive() else "Play")
+        self.view.update()
 
-        if goal_inside:
-            msg_parts.append("⚠️ GOAL is INSIDE an obstacle or aura!")
-        else:
-            msg_parts.append("✅ GOAL is safe.")
+    def toggle_play(self):
+        if self.timer.isActive():
+            self.timer.stop()
+        elif self.index < self.total():
+            self.timer.start()
+        self.refresh_playback()
 
-        self.status_label.setText(" | ".join(msg_parts))
+    def advance(self):
+        self.timer.stop()
+        self.advance_by(1)
 
-    def start_simulation(self):
-        try:
-            sx = float(self.start_x.text())
-            sy = float(self.start_y.text())
-            gx = float(self.goal_x.text())
-            gy = float(self.goal_y.text())
-        except ValueError:
-            self.status_label.setText("Status: Error - Invalid coordinates!")
-            return
+    def advance_auto(self):
+        count = max(1, self.total() // 160) if self.mode.currentIndex() == 0 else 1
+        self.advance_by(count)
 
-        if self.is_point_colliding((sx, sy)) or self.is_point_colliding((gx, gy)):
-            self.status_label.setText("Status: Cannot run! Position inside obstacle safety aura.")
-            return
-
-        selected_algo = self.algo_combo.currentText()
-        self.status_label.setText(f"Status: Exploring space ({selected_algo})...")
-        self.btn_run.setEnabled(False)
-
-        start_pos = (sx, sy)
-        goal_pos = (gx, gy)
-
-        t_start = time.perf_counter()
-
-        if selected_algo == "A* Algorithm":
-            planner = AStarPlanner(resolution=0.5)
-            self.explored_nodes, self.calculated_path = planner.plan(
-                start_pos, goal_pos, self.obstacles, 
-                x_range=(0, self.grid_size), 
-                y_range=(0, self.grid_size)
-            )
-        elif selected_algo == "Dijkstra":
-            planner = DijkstraPlanner(resolution=0.5)
-            self.explored_nodes, self.calculated_path = planner.plan(
-                start_pos, goal_pos, self.obstacles, 
-                x_range=(0, self.grid_size), 
-                y_range=(0, self.grid_size)
-            )
-
-        t_end = time.perf_counter()
-        self.execution_time_ms = (t_end - t_start) * 1000.0
-        self.runtime_label.setText(f"Runtime ({selected_algo}): {self.execution_time_ms:.2f} ms")
-
-        self.explore_index = 0
-        self.path_anim_index = 0
-        self.is_exploring = True
-
-    def clear_map(self):
-        self.explored_nodes = []
-        self.calculated_path = []
-        self.explore_index = 0
-        self.path_anim_index = 0
-        self.is_exploring = False
-        self.execution_time_ms = 0.0
-        self.status_label.setText("Status: Path cleared. Map running.")
-        self.runtime_label.setText("Runtime: -- ms")
-        self.btn_run.setEnabled(True)
-
-    def world_to_pixel(self, wx, wy, image_width=640, image_height=640):
-        scale = image_width / self.grid_size
-        px = int(round(wx * scale))
-        py = int(round(image_height - (wy * scale)))
-        return (px, py)
-
-    def draw_positive_grid(self, img):
-        h, w, _ = img.shape
-        scale = w / self.grid_size
-
-        step = 2 if self.grid_size <= 20 else 5
-        for x_m in range(0, int(self.grid_size) + 1, step):
-            px = int(x_m * scale)
-            if 0 <= px <= w:
-                cv2.line(img, (px, 0), (px, h), (45, 45, 45), 1)
-                cv2.putText(img, f"{x_m}", (px - 8, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (150, 150, 150), 1)
-
-        for y_m in range(0, int(self.grid_size) + 1, step):
-            py = int(h - (y_m * scale))
-            if 0 <= py <= h:
-                cv2.line(img, (0, py), (w, py), (45, 45, 45), 1)
-                cv2.putText(img, f"{y_m}", (5, py + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (150, 150, 150), 1)
-
-        cv2.putText(img, "(0,0)", (5, h - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (200, 200, 200), 1)
-
-    def draw_obstacle_auras(self, overlay):
-        if not self.show_auras:
-            return
-
-        aura_margin = 0.25
-
-        for obs in self.obstacles:
-            cx, cy = obs['cx'], obs['cy']
-            hw = (obs['sx'] / 2.0) + aura_margin
-            hh = (obs['sy'] / 2.0) + aura_margin
-            yaw = obs['yaw']
-
-            corners_local = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
-
-            pixel_corners = []
-            for lx, ly in corners_local:
-                if yaw != 0.0:
-                    cos_y = math.cos(yaw)
-                    sin_y = math.sin(yaw)
-                    wx = cx + (lx * cos_y - ly * sin_y)
-                    wy = cy + (lx * sin_y + ly * cos_y)
-                else:
-                    wx = cx + lx
-                    wy = cy + ly
-
-                px, py = self.world_to_pixel(wx, wy)
-                pixel_corners.append([px, py])
-
-            pts = np.array(pixel_corners, np.int32).reshape((-1, 1, 2))
-            cv2.polylines(overlay, [pts], isClosed=True, color=(255, 255, 255), thickness=2)
-
-    def update_frame(self, cv_img):
-        self.draw_positive_grid(cv_img)
-
-        overlay = cv_img.copy()
-
-        self.draw_obstacle_auras(overlay)
-
-        try:
-            sx, sy = float(self.start_x.text()), float(self.start_y.text())
-            gx, gy = float(self.goal_x.text()), float(self.goal_y.text())
-            spx, spy = self.world_to_pixel(sx, sy)
-            gpx, gpy = self.world_to_pixel(gx, gy)
-            
-            start_color = (0, 0, 255) if self.is_point_colliding((sx, sy)) else (255, 255, 0)
-            goal_color = (0, 0, 255) if self.is_point_colliding((gx, gy)) else (255, 0, 255)
-
-            cv2.circle(overlay, (spx, spy), 8, start_color, -1)
-            cv2.putText(overlay, "S", (spx-4, spy+4), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 0, 0), 1)
-            cv2.circle(overlay, (gpx, gpy), 8, goal_color, -1)
-            cv2.putText(overlay, "G", (gpx-4, gpy+4), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 0, 0), 1)
-        except ValueError:
-            pass
-
-        if self.is_exploring and self.explored_nodes:
-            chunk_size = max(1, len(self.explored_nodes) // 50)
-            end_idx = min(self.explore_index + chunk_size, len(self.explored_nodes))
-            
-            for i in range(end_idx):
-                ex, ey = self.explored_nodes[i]
-                epx, epy = self.world_to_pixel(ex, ey)
-                cv2.circle(overlay, (epx, epy), 6, (255, 180, 120), -1)
-
-            self.explore_index = end_idx
-            
-            if self.explore_index >= len(self.explored_nodes):
-                self.is_exploring = False
-                self.status_label.setText(f"Status: Path found ({self.execution_time_ms:.2f} ms). Traversing...")
-
-        elif not self.is_exploring and self.explored_nodes:
-            for ex, ey in self.explored_nodes:
-                epx, epy = self.world_to_pixel(ex, ey)
-                cv2.circle(overlay, (epx, epy), 6, (255, 180, 120), -1)
-
-            if len(self.calculated_path) > 1:
-                pixel_points = [self.world_to_pixel(pt[0], pt[1]) for pt in self.calculated_path]
-                
-                for i in range(len(pixel_points) - 1):
-                    cv2.line(overlay, pixel_points[i], pixel_points[i+1], (0, 220, 0), 3)
-
-                start_px = pixel_points[0]
-                goal_px = pixel_points[-1]
-                
-                cv2.circle(overlay, start_px, 8, (255, 255, 0), -1)
-                cv2.putText(overlay, "START", (start_px[0]-10, start_px[1]-12), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 0), 1)
-
-                cv2.circle(overlay, goal_px, 8, (255, 0, 255), -1)
-                cv2.putText(overlay, "GOAL", (goal_px[0]-10, goal_px[1]-12), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 0, 255), 1)
-
-                if self.path_anim_index < len(pixel_points):
-                    robot_px = pixel_points[self.path_anim_index]
-                    cv2.circle(overlay, robot_px, 9, (0, 255, 255), -1)
-                    cv2.circle(overlay, robot_px, 14, (0, 165, 255), 2)
-                    self.path_anim_index += 1
-                else:
-                    self.path_anim_index = len(pixel_points) - 1
-                    if "Completed" not in self.status_label.text():
-                        self.status_label.setText(f"Status: Completed ({self.execution_time_ms:.2f} ms)")
-                        self.btn_run.setEnabled(True)
-
-        if self.execution_time_ms > 0.0:
-            cv2.putText(overlay, f"Runtime: {self.execution_time_ms:.2f} ms", (450, 625), 
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
-
-        cv2.addWeighted(overlay, 0.45, cv_img, 0.55, 0, cv_img)
-
-        h, w, ch = cv_img.shape
-        bytes_per_line = ch * w
-        qt_image = QImage(cv_img.data, w, h, bytes_per_line, QImage.Format.Format_RGB888).rgbSwapped()
-        self.video_label.setPixmap(QPixmap.fromImage(qt_image))
+    def advance_by(self, count):
+        end = min(self.index + count, self.total())
+        if self.result is not None:
+            if self.mode.currentIndex() == 0:
+                for expansion in self.result.trace[self.index:end]:
+                    self.view.show_expansion(expansion)
+            else:
+                self.view.shown = end
+        self.index = end
+        if self.index >= self.total():
+            self.timer.stop()
+        self.refresh_playback()
 
     def closeEvent(self, event):
-        if self.stream_worker:
-            self.stream_worker.stop()
-        if self.gz_process:
-            try:
-                if sys.platform == "win32":
-                    subprocess.run(f"taskkill /f /t /pid {self.gz_process.pid}", capture_output=True, shell=True)
-                else:
-                    self.gz_process.terminate()
-                    self.gz_process.wait(timeout=5)
-            except Exception:
-                pass
-        kill_gazebo_processes()
-        event.accept()
+        self.timer.stop()
+        self.preview.timer.stop()
+        self.cancel_plan()
+        if self.worker is not None:
+            self.worker.wait()
+        self.preview.stop()
+        self.preview.temp.cleanup()
+        super().closeEvent(event)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--export-presets", type=Path, metavar="DIRECTORY",
+                        help="write the preset worlds as standalone Gazebo SDF files")
+    args = parser.parse_args()
+    worlds = presets()
+    if args.export_presets is not None:
+        args.export_presets.mkdir(parents=True, exist_ok=True)
+        for world in worlds:
+            write_sdf(world, args.export_presets / f"{world.key}.sdf")
+        return 0
+    app = QApplication(sys.argv)
+    dashboard = Dashboard(worlds)
+    dashboard.show()
+    return app.exec()
+
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    dashboard = CleanAppDashboard()
-    dashboard.show()
-    sys.exit(app.exec())
+    sys.exit(main())

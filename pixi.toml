@@ -11,3 +11,6 @@ pyqt6 = "*"
 gz-sim8 = "*"
 gz-transport13 = "*"
 gz-msgs10 = "*"
+
+[activation]
+scripts = ["gazebo-env.sh"]

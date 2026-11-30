@@ -1,148 +1,62 @@
-# 2D Pathfinding Simulation & Control Panel (PyQt6 & Gazebo Harmonic)
+# Gazebo Footstep Planner
 
-An interactive 2D pathfinding simulation dashboard developed for bipedal robotics and motion planning research. This project couples a **PyQt6 control GUI** with **Gazebo Harmonic** via OpenCV image streaming over Gazebo Transport (`gz-transport13`).
+A PyQt6 dashboard for comparing A* and Dijkstra footstep plans in Gazebo Harmonic. The current mode plans 2D contact positions, foot headings and alternating left/right support.
 
-The platform uses a single source of truth for obstacle management, dynamically compiling world files, overlaying configuration-space ($\mathcal{C}$-space) safety margins, and benchmarking real-time path search algorithms ($A^*$ vs. Dijkstra).
+## Run on an Apple Silicon Mac
 
----
+From the repository root, with Pixi installed:
 
-## 📸 Key Capabilities & Features
-
-* **Single Source of Truth (`obstacles.txt`):** No hardcoded SDF XML blocks. All obstacle positions, dimensions, and orientations (`cx, cy, sx, sy, yaw`) are maintained strictly inside `obstacles.txt`.
-* **Dynamic World Compiler:** `main.py` parses `obstacles.txt` on startup and dynamically generates `pathfinding_2d.sdf` before spawning Gazebo.
-* **Calibrated Parallax-Free Camera:** An overhead camera mounted at $Z = 20.0\text{ m}$ with an adjusted horizontal FOV ($0.927295\text{ rad}$) and orthogonal projection eliminates perspective parallax, ensuring a 1:1 pixel overlay match between OpenCV projections and 3D Gazebo space.
-* **Dynamic Grid & Axis Inversion Correction:** Fully handles OpenCV Y-axis image coordinate inversion (`py = height - wy * scale`) and renders a $20 \times 20\text{ m}$ positive spatial grid overlay.
-* **Safety Aura Overlays ($\mathcal{C}$-space):** Includes an interactive UI checkbox to toggle white Oriented Bounding Box (OBB) safety frames ($0.25\text{ m}$ margin) rendered directly over obstacles.
-* **Algorithm Performance Comparison:** Supports real-time execution of both $A^*$ **Algorithm** (Euclidean distance heuristic) and **Dijkstra** (uninformed search) with millisecond-precision runtime benchmarks (`time.perf_counter()`).
-* **Research Benchmark Map:** Includes a 24-element obstacle world replicating the environment from *Hornung et al. (IEEE-RAS Humanoids 2012)* for footstep planning evaluation against local minima.
-
----
-
-## 💻 Environment Setup & Dependency Installation
-
-### Option A: Using Pixi (Automated Environment - Recommended)
-
-1. **Install Pixi:**
-   ```powershell
-   iwr -useb https://pixi.sh/install.ps1 | iex
-   ```
-
-2. **Verify Pixi Installation:**
-   ```powershell
-   pixi --version
-   ```
-
-3. **Initialize Pixi Project from Scratch:**
-   ```bash
-   # Navigate to your project root folder
-   cd C:\Simulator
-
-   # Initialize a new Pixi project (creates pixi.toml)
-   pixi init
-   ```
-
-4. **Add Dependencies to Pixi Environment:**
-   ```bash
-   # Add Python and Core Computer Vision / GUI Packages
-   pixi add python pyqt numpy opencv
-
-   # Add PyPI Dependencies (Gazebo Transport & Message Bindings)
-   pixi add --pypi gz-transport13 gz-msgs10
-
-   # Install all configured dependencies into the local environment (.pixi)
-   pixi install
-   ```
-
-## 📁 Project Directory Structure
-
-```text
-gazebo-pathfinding-simulator/
-├── main.py            # Main PyQt6 control panel, Gazebo subscriber, & SDF compiler
-├── astar.py           # Custom A* grid planner with OBB clearance checking
-├── dijkstra.py        # Custom Dijkstra planner (uninformed search baseline)
-├── obstacles.txt      # Source of truth for map obstacle configurations
-├── pathfinding_2d.sdf # Dynamically generated Gazebo world file (auto-built on startup)
-├── pixi.toml          # Pixi environment configuration file
-└── README.md          # Project documentation
-```
-
----
-
-## 🚀 How to Run the Simulator
-
-### Step 1: Terminate Existing Background Processes
-
-To prevent port locks or dual-instance conflicts with Gazebo Transport, clear any lingering Gazebo processes:
-
-* **Windows (PowerShell / Command Prompt):**
-  ```powershell
-  taskkill /f /t /im gz-sim-main.exe
-  ```
-* **Linux / macOS:**
-  ```bash
-  killall -9 gz-sim-main
-  ```
-
-### Step 2: Launch the Simulation Dashboard
-
-Run the main application entry point using Pixi or Python:
-
-```bash
-# Using Pixi (Recommended)
+```sh
+pixi install --locked
 pixi run python main.py
-
 ```
 
----
+Pixi activation configures the Ogre2 search path for the bundled Gazebo installation. The dashboard launches its own Gazebo server and stops it when the app closes. If the camera is unavailable, the map remains visible using the same geometry as the planner.
 
-## 🎮 Interactive Dashboard & Control Panel
+## Plan and edit
 
-The dashboard is split into two primary panels: the **Configuration & Controls** sidebar on the left and the **640x640 Simulation View Canvas** on the right.
+1. Select a **Map**. Each preset has a suggested start and goal. To move either one, select **Set start** or **Set goal**, set the heading in **Object angle**, and click the map.
+2. Adjust **Robot geometry** and choose **A*** or **Dijkstra**. Click **Plan footsteps**. The result shows status, runtime, expanded states, step count, and cost when a plan exists.
+3. Select **Search expansions** to inspect the frontier or **Footstep plan** to view the walking sequence. **Step** advances one state expansion or one footstep. **Play** animates the selected timeline and **Restart** rewinds it.
+4. To edit a map, choose **Place wall**, **Place low obstacle**, or **Place stone**, set its dimensions and orientation, then click the target cell. Use **Remove object** or right-click to remove the topmost object. Stones are available in the stepping-stones world. Edits are kept per map for the current session.
+5. Use **Export Gazebo SDF…** to save the edited world. The SDF contains static collision and visual geometry and a top-down camera.
 
-### Control Panel Interface (`Left Window`)
+The planner places oriented rectangular feet on a 10 cm grid with 30° heading increments. Admissible step length and width are measured in the support foot’s local frame. The torso is a rectangle centered between the two feet. The planner tests the feet and torso at each stance and samples the torso between stances. In stepping stones, the whole sole must fit on one pad. Low obstacles may be stepped over when both footprints clear them. This mode visualizes geometric plans and assumes the robot can execute valid transitions. Walking dynamics and 3D swing-foot trajectories are outside its scope.
 
-1. **Algorithm Selection Dropdown (`QComboBox`):**
-   * **`A* Algorithm`:** Runs grid search weighted by Euclidean distance heuristic ($h(n) = \sqrt{\Delta x^2 + \Delta y^2}$). Highly efficient directed search.
-   * **`Dijkstra`:** Runs unweighted grid search ($h(n) = 0$). Explores radially in all directions to demonstrate baseline search tree expansion volume.
+A goal is a target torso center and heading, with 16 cm and 15° tolerances. Starts are aligned to the stance grid. The cost is the distance traveled by the stance center plus 0.065 per transition. A* uses a lower bound on remaining distance and transition count. Both planners receive the same successor graph and expansion budget. Add an entry to `PLANNERS` in `footstep.py` to expose another search method in the dashboard.
 
-2. **Coordinate Inputs (`QLineEdit`):**
-   * **`Start X` / `Start Y`:** Set starting agent pose in meters (Default: `2.0`, `2.0` | Benchmark: `10.0`, `0.8`).
-   * **`Goal X` / `Goal Y`:** Set target destination pose in meters (Default: `18.0`, `18.0` | Benchmark: `6.0`, `17.0`).
+## Maps and comparisons
 
-3. **Overlay Settings Checkbox (`QCheckBox`):**
-   * **`Show Obstacle Safety Auras`:** Toggles white Oriented Bounding Box (OBB) outline overlays ($0.25\text{ m}$ clearance margin) directly over rendered obstacles on the canvas (Default: Unchecked/OFF).
+| Map | What to try |
+| --- | --- |
+| Stepping stones | Remove the stone at about (1.39, 1.72), or set forward reach to 0.20 m. The bridge becomes impassable. |
+| Narrow passage | Set body length to 0.49 m and width to 0.52 m. The default passage becomes impassable. |
+| Sparse obstacles | Compare the goal-directed A* frontier with the larger Dijkstra frontier. |
+| U-shaped dead end | Watch how the searches explore near the closed end and route around the walls. |
+| Multi-corridor maze | With an expansion budget of **26,000**, A* finds a plan and Dijkstra reaches the budget. Increase the budget to compare their equal optimal costs. |
+| Original benchmark | The legacy obstacle layout is loaded from `obstacles.txt`. Set a new start and goal to try a longer run. |
 
-4. **Action Buttons:**
-   * **`Check Positions`:** Validates whether the current Start and Goal coordinates lie inside any obstacle bounding box or safety aura margin before executing search.
-   * **`Run Simulation`:** Starts pathfinding execution, triggers real-time search node expansion rendering, traces the solved trajectory, and animates agent traversal.
-   * **`Clear Path / Reset`:** Clears all rendered exploration nodes, solved paths, trajectory animations, and resets execution metrics.
+## Open the worlds directly in Gazebo
 
-5. **Telemetry & Runtime Readout:**
-   * **`Status` Label:** Displays system state (`Ready`, `Exploring...`, `Traversing...`, `Completed`).
-   * **`Runtime` Label:** Displays exact algorithm execution time in milliseconds (`Runtime (A* Algorithm): XX.XX ms`) computed via `time.perf_counter()`.
+Choose an exported file, or write all six presets from the command line:
 
----
-
-### Simulation View Canvas (`Right Window`)
-
-* **Live Stream Viewer:** Receives 30 FPS RGB video frames directly from Gazebo's `/simulator/camera/image` topic over `gz-transport13`.
-* **Coordinate Grid System:** Draws a positive $20 \times 20\text{ m}$ spatial grid overlay with labeled axis meters and $(0,0)$ origin at the bottom-left corner.
-* **Node Expansion Visualization:** Displays light-blue candidate search nodes as the algorithm expands outward through free space.
-* **Trajectory Animation:** Renders the computed green trajectory path once solved, along with an animated yellow agent marker tracking step-by-step progress from Start (`S`) to Goal (`G`).
-* **HUD Performance Badge:** Renders an on-canvas runtime readout (`Runtime: XX.XX ms`) in the bottom-right corner of the video frame.
-
----
-
-## 📊 Modifying Obstacles
-
-To add, remove, or modify obstacles in the world, edit `obstacles.txt` directly. Do **not** edit `pathfinding_2d.sdf` manually.
-
-### Format in `obstacles.txt`:
-
-```text
-# Format: type, x_center, y_center, width_x, height_y, yaw_radians
-box, 10.0, 7.0, 1.5, 2.5, 0.0
-box, 14.0, 11.0, 3.0, 0.6, 0.785
+```sh
+pixi run python main.py --export-presets /tmp/footstep-worlds
+pixi run gz sdf -k /tmp/footstep-worlds/stones.sdf
 ```
 
-When `main.py` launches, it parses `obstacles.txt`, updates internal collision-checking structures, and automatically rewrites `pathfinding_2d.sdf` for Gazebo.
+On macOS, start the server and Gazebo GUI in separate terminals. Use the same transport partition in both:
+
+```sh
+# Terminal 1
+GZ_PARTITION=footstep_standalone pixi run gz sim -s -r /tmp/footstep-worlds/stones.sdf
+
+# Terminal 2
+GZ_PARTITION=footstep_standalone pixi run gz sim -g
+```
+
+## Test
+
+```sh
+pixi run python -m unittest discover -s tests -v
+```
