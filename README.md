@@ -17,11 +17,11 @@ The dashboard opens in **2D map** view, which uses a fixed palette when editing 
 
 1. Select a **Map**. Each preset has a suggested start and goal. To move either one, select **Set start** or **Set goal**, set the heading in **Object angle**, and click the map.
 2. Adjust **Robot geometry** and choose **A*** or **Dijkstra**. Click **Plan footsteps**. The result shows status, runtime, expanded states, step count, and cost when a plan exists.
-3. Select **Search expansions** to inspect the frontier or **Footstep plan** to view the walking sequence. **Step** advances one state expansion or one footstep. **Play** animates the selected timeline and **Restart** rewinds it.
+3. Select **Search expansions** to inspect the frontier or **Footstep plan** to view the walking sequence. **Step** advances one state expansion or one footstep. **Play** advances the selected timeline and **Restart** rewinds it. At each planned stance the map shows the torso, head marker, and the two feet labeled L and R at their contact locations. The playback panel shows the displacement and angle of the active step. A successful search replay also reveals the completed footstep route.
 4. To edit a map, choose **Place wall**, **Place low obstacle**, or **Place stone**, set its dimensions and orientation, then click the target cell. Use **Remove object** or right-click to remove the topmost object. Stones are available in the stepping-stones world. Edits are kept per map for the current session.
 5. Use **Export Gazebo SDF…** to save the edited world. The SDF contains static collision and visual geometry and a top-down camera.
 
-The planner places oriented rectangular feet on a 10 cm grid with 30° heading increments. Admissible step length and width are measured in the support foot’s local frame. The torso is a rectangle centered between the two feet. The planner tests the feet and torso at each stance and samples the torso between stances. In stepping stones, the whole sole must fit on one pad. Low obstacles may be stepped over when both footprints clear them. This mode visualizes geometric plans and assumes the robot can execute valid transitions. Walking dynamics and 3D swing-foot trajectories are outside its scope.
+The planner places oriented rectangular feet on a 10 cm grid with 30° heading increments. Admissible step length and width are measured in the support foot’s local frame. The torso is a rectangle centered between the two feet. The planner tests the feet and torso at each stance and samples the torso between stances. In stepping stones, the whole sole must fit on one pad. The planner checks every grid offset within the configured reach and turn limits for these landings. Use **Reset robot geometry** to restore the default profile. Low obstacles may be stepped over when both footprints clear them. This mode visualizes geometric plans and assumes the robot can execute valid transitions. Walking dynamics and 3D swing-foot trajectories are outside its scope.
 
 A goal is a target torso center and heading, with 16 cm and 15° tolerances. Starts are aligned to the stance grid. The cost is the distance traveled by the stance center plus 0.065 per transition. A* uses a lower bound on remaining distance and transition count. Both planners receive the same successor graph and expansion budget. Add an entry to `PLANNERS` in `footstep.py` to expose another search method in the dashboard.
 
@@ -29,7 +29,7 @@ A goal is a target torso center and heading, with 16 cm and 15° tolerances. Sta
 
 | Map | What to try |
 | --- | --- |
-| Stepping stones | Remove the stone at about (1.39, 1.72), or set forward reach to 0.20 m. The bridge becomes impassable. |
+| Stepping stones | Remove the stone at about (1.39, 1.72), or set forward reach to 0.20 m. The bridge becomes impassable. Use the default 120,000 expansion budget for Dijkstra. |
 | Narrow passage | Set body length to 0.49 m and width to 0.52 m. The default passage becomes impassable. |
 | Sparse obstacles | Compare the goal-directed A* frontier with the larger Dijkstra frontier. |
 | U-shaped dead end | Watch how the searches explore near the closed end and route around the walls. |

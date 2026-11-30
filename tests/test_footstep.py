@@ -46,6 +46,20 @@ class PlanningTests(TestCase):
                     self.assertEqual(result.path, ())
                     self.assertIsNone(result.cost)
 
+    def test_stones_keep_reachable_landings_when_limits_increase(self):
+        defaults = FootstepGraph(self.stones, self.robot, self.stones.goal)
+        for robot in (replace(self.robot, forward=0.70), replace(self.robot, max_width=0.45)):
+            with self.subTest(robot=robot):
+                wider = FootstepGraph(self.stones, robot, self.stones.goal)
+                for key, offsets in defaults.offsets.items():
+                    self.assertTrue(set(offsets).issubset(wider.offsets[key]))
+                result = self.solve(self.stones, robot)
+                self.assertIs(result.status, Status.FOUND)
+
+    def test_stones_allow_a_longer_foot_that_still_fits(self):
+        result = self.solve(self.stones, replace(self.robot, foot_length=0.18))
+        self.assertIs(result.status, Status.FOUND)
+
     def test_body_dimensions_block_passage(self):
         wide = replace(self.robot, body_length=0.49, body_width=0.52)
         self.assertIs(self.solve(self.narrow).status, Status.FOUND)

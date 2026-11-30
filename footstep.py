@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, fields
 from enum import Enum
-from functools import cache, lru_cache
+from functools import cache, cached_property, lru_cache
 import heapq
 from itertools import count, product
 from math import ceil, cos, hypot, isfinite, pi, radians, sin
@@ -90,6 +90,11 @@ def heading_axes(heading):
     return cos(heading * ANGLE), sin(heading * ANGLE)
 
 
+def step_coordinates(dx, dy, heading):
+    c, s = heading_axes(heading)
+    return dx * c + dy * s, dy * c - dx * s
+
+
 class FootstepGraph:
     def __init__(self, world, robot, goal):
         self.world = world
@@ -103,17 +108,31 @@ class FootstepGraph:
                                   robot.body_width / 2 + robot.clearance)
         self.landing_valid = lru_cache(maxsize=32768)(self.landing_valid)
         self.stance_valid = lru_cache(maxsize=65536)(self.stance_valid)
-        self.offsets = self.build_offsets()
-        # Incoming poses are reversed into the frame of the retained support foot.
+
+    @cached_property
+    def offsets(self):
+        return self.build_stone_offsets() if self.world.gaps else self.build_offsets()
+
+    def stride_bound(self, starts):
+        if self.world.gaps:
+            # Each foot is within this distance of the retained foot.
+            robot = self.robot
+            return max(GRID, hypot(max(robot.forward, robot.backward), robot.max_width))
+        # Reverse each incoming offset around the foot that stays in place.
         incoming = {(heading, side): [(0, 0)] for heading, side in self.offsets}
         for (heading, side), moves in self.offsets.items():
             for i, j, next_heading in moves:
                 incoming[next_heading, -side].append((-i, -j))
+        for stance in starts:
+            base = stance.support
+            other = stance.right if stance.support_left else stance.left
+            side = -1 if stance.support_left else 1
+            incoming[base.heading, side].append((other.i - base.i, other.j - base.j))
         max_stride = max((hypot(i - a, j - b) * GRID / 2
                           for key, moves in self.offsets.items()
                           for i, j, _ in moves
                           for a, b in incoming[key]), default=0)
-        self.max_stride = max(max_stride, GRID)
+        return max(max_stride, GRID)
 
     def foot_box(self, foot):
         return Box(foot.x, foot.y, self.robot.foot_length, self.robot.foot_width, foot.yaw)
@@ -171,10 +190,8 @@ class FootstepGraph:
         )
 
     def step_in_range(self, i, j, heading, side):
-        c, s = heading_axes(heading)
-        dx, dy = i * GRID, j * GRID
-        forward = dx * c + dy * s
-        width = (dy * c - dx * s) * side
+        forward, width = step_coordinates(i * GRID, j * GRID, heading)
+        width *= side
         return (-self.robot.backward - EPSILON <= forward <= self.robot.forward + EPSILON
                 and self.robot.min_width - EPSILON <= width <= self.robot.max_width + EPSILON)
 
@@ -187,14 +204,26 @@ class FootstepGraph:
             dx, dy = -s * width / 2, c * width / 2
             left = Foot(round((x + dx) / GRID), round((y + dy) / GRID), heading)
             right = Foot(round((x - dx) / GRID), round((y - dy) / GRID), heading)
-            if self.step_in_range(left.i - right.i, left.j - right.j, heading, 1):
-                if self.stance_valid(left, right):
-                    for base, other, side in ((left, right, -1), (right, left, 1)):
-                        for i, j, _ in self.offsets[base.heading, side]:
-                            stride = hypot(i + base.i - other.i, j + base.j - other.j) * GRID / 2
-                            self.max_stride = max(self.max_stride, stride)
-                    return (Stance(left, right, True), Stance(left, right, False))
+            if (self.step_in_range(left.i - right.i, left.j - right.j, heading, 1)
+                    and self.stance_valid(left, right)):
+                return (Stance(left, right, True), Stance(left, right, False))
         return ()
+
+    def build_stone_offsets(self):
+        """Keep every reachable offset so widening a limit preserves stone landings."""
+        robot = self.robot
+        reach = hypot(max(robot.forward, robot.backward), robot.max_width)
+        radius = ceil(min(reach, self.world.size) / GRID)
+        choices = tuple(product(range(-radius, radius + 1), repeat=2))
+        max_turn = int((self.max_angle + EPSILON) / ANGLE)
+        return {
+            (heading, side): tuple(
+                (i, j, (heading + turn) % HEADINGS)
+                for i, j in choices if self.step_in_range(i, j, heading, side)
+                for turn in range(-max_turn, max_turn + 1)
+            )
+            for heading, side in product(range(HEADINGS), (-1, 1))
+        }
 
     def build_offsets(self):
         robot = self.robot
@@ -253,11 +282,11 @@ class FootstepGraph:
         gx, gy, gyaw = self.goal
         return hypot(x - gx, y - gy) <= GOAL_RADIUS and abs(angle_delta(yaw, gyaw)) <= GOAL_YAW
 
-    def lower_bound(self, stance):
+    def lower_bound(self, stance, max_stride):
         x, y, _ = stance_pose(stance)
         gx, gy, _ = self.goal
         distance = max(0.0, hypot(x - gx, y - gy) - GOAL_RADIUS)
-        return distance + ceil(distance / self.max_stride - EPSILON) * STEP_COST
+        return distance + ceil(distance / max_stride - EPSILON) * STEP_COST
 
 
 class Status(Enum):
@@ -328,7 +357,9 @@ def best_first(graph, starts, heuristic, budget, cancelled, record, started):
 
 
 def astar(graph, starts, budget, cancelled, record, started):
-    return best_first(graph, starts, graph.lower_bound, budget, cancelled, record, started)
+    max_stride = graph.stride_bound(starts)
+    return best_first(graph, starts, lambda stance: graph.lower_bound(stance, max_stride),
+                      budget, cancelled, record, started)
 
 
 def dijkstra(graph, starts, budget, cancelled, record, started):

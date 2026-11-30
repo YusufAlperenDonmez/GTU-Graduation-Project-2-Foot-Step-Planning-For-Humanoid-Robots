@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter
 from dataclasses import replace
-from math import cos, radians, sin
+from math import cos, degrees, radians, sin
 import os
 from pathlib import Path
 import signal
@@ -23,7 +23,10 @@ from PyQt6.QtWidgets import (
     QHBoxLayout, QLabel, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from footstep import GRID, PLANNERS, Robot, Status, plan, stance_pose
+from footstep import (
+    GRID, PLANNERS, FootstepGraph, Robot, Status, angle_delta, plan, step_coordinates,
+)
+from robot_view import LEFT, RIGHT, draw_robot
 from world import Box, CAMERA_TOPIC, COLORS, Terrain, presets, write_sdf
 
 
@@ -37,8 +40,6 @@ ROBOT_FIELDS = {
 FRONTIER = QColor("#efbd60")
 EXPANDED = QColor("#78a5e0")
 CURRENT = QColor("#fcf8e8")
-LEFT = QColor("#3ecbc2")
-RIGHT = QColor("#f08075")
 
 
 class PlannerWorker(QThread):
@@ -167,6 +168,7 @@ class MapView(QWidget):
         self.world = None
         self.robot = Robot()
         self.start = None
+        self.start_stance = None
         self.goal = None
         self.frontier = set()
         self.frontier_cells = Counter()
@@ -174,6 +176,7 @@ class MapView(QWidget):
         self.current = None
         self.plan = ()
         self.shown = 0
+        self.show_route = False
 
     def square(self):
         edge = min(self.width(), self.height()) - 22
@@ -195,6 +198,7 @@ class MapView(QWidget):
         self.current = None
         self.plan = ()
         self.shown = 0
+        self.show_route = False
 
     def show_expansion(self, expansion):
         state = expansion.stance
@@ -253,23 +257,16 @@ class MapView(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(pixel(self.current.x, self.current.y), 5, 5)
 
-        if self.shown:
-            displayed = self.plan[:self.shown]
-            for index, state in enumerate(displayed):
+        if self.show_route:
+            for index, state in enumerate(self.plan[:self.shown - 1]):
                 feet = ((state.left, True), (state.right, False)) if index == 0 else (
                     (state.support, state.support_left),
                 )
                 for foot, left in feet:
                     color = QColor(LEFT if left else RIGHT)
-                    if index + 1 != len(displayed):
-                        color.setAlpha(160)
+                    color.setAlpha(115)
                     draw_box(Box(foot.x, foot.y, self.robot.foot_length,
                                  self.robot.foot_width, foot.yaw), color)
-            x, y, yaw = stance_pose(displayed[-1])
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(CURRENT, 1, Qt.PenStyle.DashLine))
-            body = Box(x, y, self.robot.body_length, self.robot.body_width, yaw)
-            painter.drawPolygon(QPolygonF([pixel(*point) for point in body.corners()]))
 
         for pose, color, label in ((self.start, LEFT, "S"), (self.goal, RIGHT, "G")):
             if pose is not None:
@@ -281,6 +278,11 @@ class MapView(QWidget):
                 painter.drawEllipse(p, 7, 7)
                 painter.drawText(QRectF(p.x() - 7, p.y() - 7, 14, 14),
                                  Qt.AlignmentFlag.AlignCenter, label)
+
+        if self.shown:
+            draw_robot(painter, pixel, scale, self.robot, self.plan[self.shown - 1])
+        elif self.start_stance:
+            draw_robot(painter, pixel, scale, self.robot, self.start_stance)
 
 
 class Dashboard(QWidget):
@@ -354,11 +356,12 @@ class Dashboard(QWidget):
         for key, title in ROBOT_FIELDS.items():
             limit = 90 if key == "max_turn" else 20
             value = self.number(getattr(robot, key), 0, limit, decimals=0 if key == "max_turn" else 3)
-            value.valueChanged.connect(self.discard_result)
+            value.valueChanged.connect(self.change_robot)
             if key == "max_turn":
                 value.setToolTip("Heading choices are spaced 30° apart.")
             self.robot_inputs[key] = value
             inputs.addRow(title, value)
+        inputs.addRow(self.button("Reset robot geometry", self.reset_robot))
 
         group = QGroupBox("Search")
         side.insertWidget(1, group)
@@ -386,6 +389,8 @@ class Dashboard(QWidget):
         search.addRow(self.play, self.step)
         search.addRow(self.restart)
         self.cursor = QLabel()
+        self.cursor.setWordWrap(True)
+        self.cursor.setMinimumHeight(self.cursor.fontMetrics().lineSpacing() * 3 + 3)
         search.addRow(self.cursor)
         self.legend = QLabel('● <font color="#bf8126">Frontier</font> · '
                              '<font color="#477bb6">Expanded</font> · Current ring<br>'
@@ -435,6 +440,7 @@ class Dashboard(QWidget):
             if self.map_display.currentData():
                 self.preview.load(world)
         self.discard_result()
+        self.update_initial_stance()
 
     def change_map_display(self):
         show_camera = self.map_display.currentData()
@@ -497,6 +503,33 @@ class Dashboard(QWidget):
             self.view.camera = image
             self.view.update()
 
+    def read_robot(self):
+        return Robot(**{key: widget.value() for key, widget in self.robot_inputs.items()})
+
+    def update_initial_stance(self):
+        try:
+            self.view.robot = self.read_robot()
+        except ValueError as exc:
+            self.view.start_stance = None
+            self.status.setText(str(exc))
+        else:
+            graph = FootstepGraph(self.world, self.view.robot, self.world.goal)
+            starts = graph.initial(*self.world.start)
+            self.view.start_stance = starts[0] if starts else None
+        self.view.update()
+
+    def change_robot(self):
+        self.discard_result()
+        self.update_initial_stance()
+
+    def reset_robot(self):
+        defaults = Robot()
+        for key, widget in self.robot_inputs.items():
+            previous = widget.blockSignals(True)
+            widget.setValue(getattr(defaults, key))
+            widget.blockSignals(previous)
+        self.change_robot()
+
     def discard_result(self):
         self.cancel_plan()
         self.result = None
@@ -507,7 +540,7 @@ class Dashboard(QWidget):
         if self.worker is not None:
             return
         try:
-            robot = Robot(**{key: widget.value() for key, widget in self.robot_inputs.items()})
+            robot = self.read_robot()
         except ValueError as exc:
             self.status.setText(str(exc))
             return
@@ -549,6 +582,8 @@ class Dashboard(QWidget):
         summary = f"{result.status.value} · {result.milliseconds:.1f} ms · {result.expanded:,} expanded"
         if result.cost is not None:
             summary += f" · {len(result.path) - 1} steps · cost {result.cost:.3f}"
+        if result.status is Status.NO_PATH and self.world.gaps:
+            summary += " · Check foot size, forward reach and step width."
         self.status.setText(summary)
         if not result.trace and result.path:
             self.mode.setCurrentIndex(1)
@@ -582,7 +617,16 @@ class Dashboard(QWidget):
         if self.mode.currentIndex() == 0:
             self.cursor.setText(f"Expansion {self.index:,} / {self.total():,}")
         else:
-            self.cursor.setText(f"Step {max(0, self.index - 1):,} / {max(0, self.total() - 1):,}")
+            text = f"Step {max(0, self.index - 1):,} / {max(0, self.total() - 1):,}"
+            if self.index > 1:
+                previous, current = self.result.path[self.index - 2:self.index]
+                support, landing = previous.support, current.support
+                forward, width = step_coordinates(landing.x - support.x, landing.y - support.y,
+                                                  support.heading)
+                turn = degrees(angle_delta(support.yaw, landing.yaw))
+                side = "Left" if current.support_left else "Right"
+                text += f" · {side} foot\nForward {forward:+.2f} m · Width {abs(width):.2f} m · Turn {turn:+.0f}°"
+            self.cursor.setText(text)
         self.play.setText("Pause" if self.timer.isActive() else "Play")
         self.view.update()
 
@@ -590,7 +634,7 @@ class Dashboard(QWidget):
         if self.timer.isActive():
             self.timer.stop()
         elif self.index < self.total():
-            self.timer.start()
+            self.timer.start(420 if self.mode.currentIndex() == 1 else 75)
         self.refresh_playback()
 
     def advance(self):
@@ -607,6 +651,11 @@ class Dashboard(QWidget):
             if self.mode.currentIndex() == 0:
                 for expansion in self.result.trace[self.index:end]:
                     self.view.show_expansion(expansion)
+                if end == self.total() and self.result.path:
+                    self.view.current = None
+                    self.view.plan = self.result.path
+                    self.view.shown = len(self.result.path)
+                    self.view.show_route = True
             else:
                 self.view.shown = end
         self.index = end
