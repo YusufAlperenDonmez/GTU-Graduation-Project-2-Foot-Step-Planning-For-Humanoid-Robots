@@ -1,6 +1,6 @@
 """Finite 2D stance graph and interchangeable footstep searches."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from enum import Enum
 from functools import cache, cached_property, lru_cache
 import heapq
@@ -43,6 +43,23 @@ class Robot:
             raise ValueError("Invalid backward reach, clearance or width range")
         if not 0 <= self.max_turn <= 90:
             raise ValueError("Max turn must be between 0° and 90°")
+
+
+STANDARD_ROBOT = Robot()
+ROBOT_PROFILES = {
+    "Standard": STANDARD_ROBOT,
+    "Wide torso / short reach": replace(
+        STANDARD_ROBOT, body_width=0.52, body_length=0.49, forward=0.20, backward=0.10,
+    ),
+    "Slim torso / long reach": replace(
+        STANDARD_ROBOT, body_width=0.22, body_length=0.26, forward=0.65, backward=0.23,
+        foot_length=0.14, foot_width=0.09,
+    ),
+    "Large feet": replace(
+        STANDARD_ROBOT, body_width=0.30, forward=0.40, min_width=0.18,
+        foot_length=0.27, foot_width=0.16,
+    ),
+}
 
 
 @dataclass(frozen=True, slots=True)

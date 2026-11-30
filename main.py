@@ -19,12 +19,13 @@ from gz.transport13 import Node, NodeOptions
 from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
     QHBoxLayout, QLabel, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from footstep import (
-    GRID, PLANNERS, FootstepGraph, Robot, Status, angle_delta, plan, step_coordinates,
+    GRID, PLANNERS, ROBOT_PROFILES, STANDARD_ROBOT, FootstepGraph, Robot, Status,
+    angle_delta, plan, step_coordinates,
 )
 from robot_view import LEFT, RIGHT, draw_robot
 from world import Box, CAMERA_TOPIC, COLORS, Terrain, presets, write_sdf
@@ -166,7 +167,8 @@ class MapView(QWidget):
         self.setMinimumSize(500, 500)
         self.camera = QImage()
         self.world = None
-        self.robot = Robot()
+        self.robot = STANDARD_ROBOT
+        self.show_robot = True
         self.start = None
         self.start_stance = None
         self.goal = None
@@ -257,7 +259,7 @@ class MapView(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(pixel(self.current.x, self.current.y), 5, 5)
 
-        if self.show_route:
+        if self.show_robot and self.show_route:
             for index, state in enumerate(self.plan[:self.shown - 1]):
                 feet = ((state.left, True), (state.right, False)) if index == 0 else (
                     (state.support, state.support_left),
@@ -279,10 +281,10 @@ class MapView(QWidget):
                 painter.drawText(QRectF(p.x() - 7, p.y() - 7, 14, 14),
                                  Qt.AlignmentFlag.AlignCenter, label)
 
-        if self.shown:
-            draw_robot(painter, pixel, scale, self.robot, self.plan[self.shown - 1])
-        elif self.start_stance:
-            draw_robot(painter, pixel, scale, self.robot, self.start_stance)
+        if self.show_robot:
+            stance = self.plan[self.shown - 1] if self.shown else self.start_stance
+            if stance is not None:
+                draw_robot(painter, pixel, scale, self.robot, stance)
 
 
 class Dashboard(QWidget):
@@ -311,7 +313,7 @@ class Dashboard(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(controls)
-        scroll.setMinimumWidth(335)
+        scroll.setMinimumWidth(350)
         layout.addWidget(scroll, 2)
         map_column = QVBoxLayout()
         layout.addLayout(map_column, 5)
@@ -330,6 +332,10 @@ class Dashboard(QWidget):
         self.map_display.addItem("Gazebo camera", True)
         self.map_display.currentIndexChanged.connect(self.change_map_display)
         world_form.addRow("View", self.map_display)
+        self.robot_visibility = QCheckBox("Show robot and footprints")
+        self.robot_visibility.setChecked(True)
+        self.robot_visibility.toggled.connect(self.toggle_robot_visibility)
+        world_form.addRow(self.robot_visibility)
         self.tool = QComboBox()
         for title, value in (
             ("Inspect", None), ("Place wall", "wall"), ("Place low obstacle", "low"),
@@ -351,11 +357,10 @@ class Dashboard(QWidget):
         group = QGroupBox("Robot geometry")
         side.addWidget(group)
         inputs = QFormLayout(group)
-        robot = Robot()
         self.robot_inputs = {}
         for key, title in ROBOT_FIELDS.items():
             limit = 90 if key == "max_turn" else 20
-            value = self.number(getattr(robot, key), 0, limit, decimals=0 if key == "max_turn" else 3)
+            value = self.number(getattr(STANDARD_ROBOT, key), 0, limit, decimals=0 if key == "max_turn" else 3)
             value.valueChanged.connect(self.change_robot)
             if key == "max_turn":
                 value.setToolTip("Heading choices are spaced 30° apart.")
@@ -366,6 +371,12 @@ class Dashboard(QWidget):
         group = QGroupBox("Search")
         side.insertWidget(1, group)
         search = QFormLayout(group)
+        self.robot_profile = QComboBox()
+        for name, profile in ROBOT_PROFILES.items():
+            self.robot_profile.addItem(name, profile)
+        self.robot_profile.addItem("Custom")
+        self.robot_profile.currentIndexChanged.connect(self.load_robot_profile)
+        search.addRow("Robot profile", self.robot_profile)
         self.algorithm = QComboBox()
         self.algorithm.addItems(PLANNERS)
         self.algorithm.currentIndexChanged.connect(self.discard_result)
@@ -503,6 +514,10 @@ class Dashboard(QWidget):
             self.view.camera = image
             self.view.update()
 
+    def toggle_robot_visibility(self, visible):
+        self.view.show_robot = visible
+        self.view.update()
+
     def read_robot(self):
         return Robot(**{key: widget.value() for key, widget in self.robot_inputs.items()})
 
@@ -519,16 +534,26 @@ class Dashboard(QWidget):
         self.view.update()
 
     def change_robot(self):
+        self.robot_profile.setCurrentIndex(self.robot_profile.count() - 1)
+        self.discard_result()
+        self.update_initial_stance()
+
+    def load_robot_profile(self):
+        profile = self.robot_profile.currentData()
+        if profile is None:
+            return
+        for key, widget in self.robot_inputs.items():
+            previous = widget.blockSignals(True)
+            widget.setValue(getattr(profile, key))
+            widget.blockSignals(previous)
         self.discard_result()
         self.update_initial_stance()
 
     def reset_robot(self):
-        defaults = Robot()
-        for key, widget in self.robot_inputs.items():
-            previous = widget.blockSignals(True)
-            widget.setValue(getattr(defaults, key))
-            widget.blockSignals(previous)
-        self.change_robot()
+        if self.robot_profile.currentIndex() == 0:
+            self.load_robot_profile()
+        else:
+            self.robot_profile.setCurrentIndex(0)
 
     def discard_result(self):
         self.cancel_plan()

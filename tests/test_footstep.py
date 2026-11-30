@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from xml.etree import ElementTree as ET
 
-from footstep import FootstepGraph, PLANNERS, Robot, Status, plan
+from footstep import FootstepGraph, PLANNERS, ROBOT_PROFILES, Robot, Status, plan
 from world import Box, Terrain, presets, write_sdf
 
 
@@ -64,6 +64,23 @@ class PlanningTests(TestCase):
         wide = replace(self.robot, body_length=0.49, body_width=0.52)
         self.assertIs(self.solve(self.narrow).status, Status.FOUND)
         self.assertIs(self.solve(self.narrow, wide).status, Status.NO_PATH)
+
+    def test_robot_profiles_distinguish_passage_and_foothold_constraints(self):
+        expected = {
+            "Standard": (Status.FOUND, Status.FOUND),
+            "Wide torso / short reach": (Status.NO_PATH, Status.NO_PATH),
+            "Slim torso / long reach": (Status.FOUND, Status.FOUND),
+            "Large feet": (Status.NO_PATH, Status.FOUND),
+        }
+        for name, statuses in expected.items():
+            for world, status in zip((self.stones, self.narrow), statuses):
+                with self.subTest(profile=name, map=world.key):
+                    result = self.solve(world, ROBOT_PROFILES[name])
+                    self.assertIs(result.status, status)
+        for world in (self.stones, self.narrow):
+            standard = self.solve(world, ROBOT_PROFILES["Standard"])
+            slim = self.solve(world, ROBOT_PROFILES["Slim torso / long reach"])
+            self.assertLess(len(slim.path), len(standard.path))
 
     def test_maze_distinguishes_equal_expansion_budgets(self):
         astar = self.solve(self.maze, budget=26_000, record=True)
