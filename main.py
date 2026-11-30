@@ -27,7 +27,7 @@ from footstep import (
     GRID, PLANNERS, ROBOT_PROFILES, STANDARD_ROBOT, FootstepGraph, Robot, Status,
     angle_delta, plan, step_coordinates,
 )
-from robot_view import LEFT, RIGHT, draw_robot
+from robot_view import LEFT, RIGHT, draw_planned_footprints, draw_robot
 from world import Box, CAMERA_TOPIC, COLORS, Terrain, presets, write_sdf
 
 
@@ -169,6 +169,7 @@ class MapView(QWidget):
         self.world = None
         self.robot = STANDARD_ROBOT
         self.show_robot = True
+        self.show_footprints = False
         self.start = None
         self.start_stance = None
         self.goal = None
@@ -178,7 +179,6 @@ class MapView(QWidget):
         self.current = None
         self.plan = ()
         self.shown = 0
-        self.show_route = False
 
     def square(self):
         edge = min(self.width(), self.height()) - 22
@@ -200,7 +200,6 @@ class MapView(QWidget):
         self.current = None
         self.plan = ()
         self.shown = 0
-        self.show_route = False
 
     def show_expansion(self, expansion):
         state = expansion.stance
@@ -259,16 +258,10 @@ class MapView(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(pixel(self.current.x, self.current.y), 5, 5)
 
-        if self.show_robot and self.show_route:
-            for index, state in enumerate(self.plan[:self.shown - 1]):
-                feet = ((state.left, True), (state.right, False)) if index == 0 else (
-                    (state.support, state.support_left),
-                )
-                for foot, left in feet:
-                    color = QColor(LEFT if left else RIGHT)
-                    color.setAlpha(115)
-                    draw_box(Box(foot.x, foot.y, self.robot.foot_length,
-                                 self.robot.foot_width, foot.yaw), color)
+        stance = self.plan[self.shown - 1] if self.shown else None
+        if self.show_footprints and self.plan:
+            active = stance if self.shown > 1 else None
+            draw_planned_footprints(painter, pixel, scale, self.robot, self.plan, active)
 
         for pose, color, label in ((self.start, LEFT, "S"), (self.goal, RIGHT, "G")):
             if pose is not None:
@@ -282,7 +275,7 @@ class MapView(QWidget):
                                  Qt.AlignmentFlag.AlignCenter, label)
 
         if self.show_robot:
-            stance = self.plan[self.shown - 1] if self.shown else self.start_stance
+            stance = stance or self.start_stance
             if stance is not None:
                 draw_robot(painter, pixel, scale, self.robot, stance)
 
@@ -332,10 +325,13 @@ class Dashboard(QWidget):
         self.map_display.addItem("Gazebo camera", True)
         self.map_display.currentIndexChanged.connect(self.change_map_display)
         world_form.addRow("View", self.map_display)
-        self.robot_visibility = QCheckBox("Show robot and footprints")
+        self.robot_visibility = QCheckBox("Show robot")
         self.robot_visibility.setChecked(True)
         self.robot_visibility.toggled.connect(self.toggle_robot_visibility)
         world_form.addRow(self.robot_visibility)
+        self.footprint_visibility = QCheckBox("Show planned footprints")
+        self.footprint_visibility.toggled.connect(self.toggle_footprint_visibility)
+        world_form.addRow(self.footprint_visibility)
         self.tool = QComboBox()
         for title, value in (
             ("Inspect", None), ("Place wall", "wall"), ("Place low obstacle", "low"),
@@ -518,6 +514,10 @@ class Dashboard(QWidget):
         self.view.show_robot = visible
         self.view.update()
 
+    def toggle_footprint_visibility(self, visible):
+        self.view.show_footprints = visible
+        self.view.update()
+
     def read_robot(self):
         return Robot(**{key: widget.value() for key, widget in self.robot_inputs.items()})
 
@@ -624,8 +624,8 @@ class Dashboard(QWidget):
         self.index = 0
         self.view.reset_search()
         if self.result is not None:
+            self.view.plan = self.result.path
             if self.mode.currentIndex() == 1:
-                self.view.plan = self.result.path
                 self.view.shown = min(1, len(self.view.plan))
                 self.index = self.view.shown
             else:
@@ -678,9 +678,7 @@ class Dashboard(QWidget):
                     self.view.show_expansion(expansion)
                 if end == self.total() and self.result.path:
                     self.view.current = None
-                    self.view.plan = self.result.path
-                    self.view.shown = len(self.result.path)
-                    self.view.show_route = True
+                    self.view.shown = len(self.view.plan)
             else:
                 self.view.shown = end
         self.index = end
