@@ -10,7 +10,8 @@ from world import Box, Terrain, presets, write_sdf
 
 class PlanningTests(TestCase):
     def setUp(self):
-        self.stones, self.narrow, self.sparse, self.dead_end, self.maze, self.original = presets()
+        (self.stones, self.narrow, self.sparse, self.dead_end, self.maze,
+         self.original, self.clutter) = presets()
         self.robot = Robot()
 
     def solve(self, world, robot=None, algorithm="A*", budget=120_000, record=False):
@@ -81,6 +82,18 @@ class PlanningTests(TestCase):
             standard = self.solve(world, ROBOT_PROFILES["Standard"])
             slim = self.solve(world, ROBOT_PROFILES["Slim torso / long reach"])
             self.assertLess(len(slim.path), len(standard.path))
+
+    def test_cluttered_comparison_uses_different_foot_positions_at_equal_cost(self):
+        astar = self.solve(self.clutter)
+        dijkstra = self.solve(self.clutter, algorithm="Dijkstra")
+        self.assertIs(astar.status, Status.FOUND)
+        self.assertIs(dijkstra.status, Status.FOUND)
+        self.assertAlmostEqual(astar.cost, dijkstra.cost)
+
+        astar_landings = {(step.support.i, step.support.j) for step in astar.path[1:]}
+        dijkstra_landings = {(step.support.i, step.support.j) for step in dijkstra.path[1:]}
+        self.assertEqual(len(astar_landings - dijkstra_landings), 3)
+        self.assertEqual(len(dijkstra_landings - astar_landings), 3)
 
     def test_maze_distinguishes_equal_expansion_budgets(self):
         astar = self.solve(self.maze, budget=26_000, record=True)

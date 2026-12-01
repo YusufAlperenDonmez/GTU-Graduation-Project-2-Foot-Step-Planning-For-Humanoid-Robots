@@ -46,10 +46,11 @@ The saved profiles vary torso size, foot size and step reach. Short and long leg
 | U-shaped dead end | Watch how the searches explore near the closed end and route around the walls. |
 | Multi-corridor maze | With an expansion budget of **26,000**, A* finds a plan and Dijkstra reaches the budget. Increase the budget to compare their equal optimal costs. |
 | Original benchmark | The legacy obstacle layout is loaded from `obstacles.txt`. Set a new start and goal to try a longer run. |
+| Cluttered comparison | Use **Standard**, the preset start and goal, and the default budget. Enable **Show planned footprints**. With 12 obstacles, A* and Dijkstra each choose three landing positions absent from the other plan. Both plans have eight steps and a cost of about 2.578. |
 
 ## Open the worlds directly in Gazebo
 
-Choose an exported file, or write all six presets from the command line:
+Choose an exported file, or write all presets from the command line:
 
 ```sh
 pixi run python main.py --export-presets /tmp/footstep-worlds
