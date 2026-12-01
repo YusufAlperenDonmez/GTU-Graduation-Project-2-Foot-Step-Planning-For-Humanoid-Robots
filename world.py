@@ -141,6 +141,8 @@ def presets():
         World("dead_end", "U-shaped dead end", 2.2, (0.32, 1.10, 0), (1.9, 1.10, 0), dead_end),
         World("maze", "Multi-corridor maze", 2.4, (0.38, 1.17, 0), (2.05, 1.36, 0), maze),
         legacy_world(),
+        World("equal_cost_detours", "Equal-cost detours", 2.0, (0.3, 1.0, 0), (1.7, 1.0, 0),
+              (Terrain("wall", Box(1.0, 1.0, 0.18, 0.24)),)),
     )
 
 
