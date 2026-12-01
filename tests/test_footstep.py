@@ -4,14 +4,14 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from xml.etree import ElementTree as ET
 
-from footstep import FootstepGraph, PLANNERS, ROBOT_PROFILES, Robot, Status, plan, stance_pose
+from footstep import FootstepGraph, PLANNERS, ROBOT_PROFILES, Robot, Status, plan
 from world import Box, Terrain, presets, write_sdf
 
 
 class PlanningTests(TestCase):
     def setUp(self):
         (self.stones, self.narrow, self.sparse, self.dead_end, self.maze,
-         self.original, self.detours) = presets()
+         self.original, self.clutter) = presets()
         self.robot = Robot()
 
     def solve(self, world, robot=None, algorithm="A*", budget=120_000, record=False):
@@ -83,19 +83,17 @@ class PlanningTests(TestCase):
             slim = self.solve(world, ROBOT_PROFILES["Slim torso / long reach"])
             self.assertLess(len(slim.path), len(standard.path))
 
-    def test_equal_cost_detours_use_opposite_sides(self):
-        astar = self.solve(self.detours)
-        dijkstra = self.solve(self.detours, algorithm="Dijkstra")
+    def test_cluttered_comparison_uses_different_foot_positions_at_equal_cost(self):
+        astar = self.solve(self.clutter)
+        dijkstra = self.solve(self.clutter, algorithm="Dijkstra")
         self.assertIs(astar.status, Status.FOUND)
         self.assertIs(dijkstra.status, Status.FOUND)
         self.assertAlmostEqual(astar.cost, dijkstra.cost)
 
-        wall = self.detours.objects[0].box
-        for result, side in ((astar, -1), (dijkstra, 1)):
-            poses = [stance_pose(stance) for stance in result.path]
-            crossing = [y for x, y, _ in poses if abs(x - wall.x) <= wall.length / 2]
-            self.assertTrue(crossing)
-            self.assertTrue(all((y - wall.y) * side > wall.width / 2 for y in crossing))
+        astar_landings = {(step.support.i, step.support.j) for step in astar.path[1:]}
+        dijkstra_landings = {(step.support.i, step.support.j) for step in dijkstra.path[1:]}
+        self.assertEqual(len(astar_landings - dijkstra_landings), 3)
+        self.assertEqual(len(dijkstra_landings - astar_landings), 3)
 
     def test_maze_distinguishes_equal_expansion_budgets(self):
         astar = self.solve(self.maze, budget=26_000, record=True)
