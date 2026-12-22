@@ -1,6 +1,6 @@
 # Gazebo Footstep Planner
 
-A PyQt6 dashboard for comparing A* and Dijkstra footstep plans in Gazebo Harmonic. The current mode plans 2D contact positions, foot headings and alternating left/right support.
+A PyQt6 dashboard for comparing A*, Dijkstra, and obstacle-aware A* footstep plans in Gazebo Harmonic. The current mode plans 2D contact positions, foot headings and alternating left/right support.
 
 ## Run on an Apple Silicon Mac
 
@@ -44,25 +44,22 @@ pixi run python benchmark.py --profile Standard --output docs/heuristic-benchmar
 
 ## Robot profiles
 
-The saved profiles vary torso size, foot size and step reach. Short and long legs are modeled through forward and backward reach.
-
-| Profile | Stepping stones with A* | Narrow passage with A* |
-| --- | --- | --- |
-| Standard | 7 steps | 7 steps |
-| Wide torso / short reach | No route with 0.20 m forward reach | No route with a 0.52 m torso width |
-| Slim torso / long reach | 6 steps | 4 steps |
-| Large feet | No route with 0.27 × 0.16 m feet | 5 steps |
+The saved profiles vary torso size, foot size and step reach. Short and long legs are modeled through forward and backward reach. The small bridge stones exclude the large-foot profile; the 0.50 m gate in Narrow passage excludes the wide-torso profile.
 
 ## Maps and comparisons
 
 | Map | What to try |
 | --- | --- |
-| Stepping stones | Remove the stone at about (1.39, 1.72), or set forward reach to 0.20 m. The bridge becomes impassable. Use the default 120,000 expansion budget for Dijkstra. |
-| Narrow passage | Set body length to 0.49 m and width to 0.52 m. The default passage becomes impassable. |
-| Sparse obstacles | Compare the goal-directed A* frontier with the larger Dijkstra frontier. |
-| U-shaped dead end | Watch how the searches explore near the closed end and route around the walls. |
+| Stepping stones | Cross the zigzag bridge sections and turn on the larger platforms; walls and low obstacles flank the start and finish. Remove the stone at (1.90, 1.60), or set forward reach to 0.20 m, to break the first bridge. |
+| Narrow passage | Navigate the approach baffles and pass through the only 0.50 m gate in the central divider. The wide torso cannot fit. |
+| Sparse obstacles | Choose a route among 12 rotated walls and four low obstacles. Compare the goal-directed A* frontier with Dijkstra's. |
+| U-shaped dead end | The open side of the central U faces the start, but the goal is behind its closed end. Route around its top or bottom. |
 | Multi-corridor maze | A 10 × 10 m maze with 25 walls. A* needs about 88,000 expansions and A* + count + thickness about 4,800. Dijkstra hits the limit even with a 500,000 budget. |
-| Original benchmark | The legacy obstacle layout is loaded from `obstacles.txt`. Set a new start and goal to try a longer run. |
+| Scaled original benchmark | The 20 × 20 m obstacle layout from `obstacles.txt` is scaled to 10 × 10 m, with a longer start-to-goal route through the original clutter. |
+
+All six presets are 10 × 10 m. The default expansion budget is 200,000; Dijkstra may reach it on the longer maps.
+
+See [the preset map overview](docs/presets-overview.png) for the obstacle layouts and suggested start/goal positions.
 
 ## Open the worlds directly in Gazebo
 

@@ -2,8 +2,8 @@
 
     pixi run python benchmark.py [--profile NAME ...] [--budget N] [--output FILE]
 
-Prints one Markdown table per map. "Cost ×" is the plan cost divided by the
-optimal cost that A* and Dijkstra agree on.
+Prints one Markdown table per map. "Cost ×" divides the plan cost by the
+lowest cost found by A* or Dijkstra.
 """
 
 import argparse
@@ -54,7 +54,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--profile", action="append", choices=list(ROBOT_PROFILES),
                         help="Robot profile to test (repeatable; default: Standard)")
-    parser.add_argument("--budget", type=int, default=120_000)
+    parser.add_argument("--budget", type=int, default=200_000)
     parser.add_argument("--output", type=Path, help="Also write the report to this file")
     args = parser.parse_args()
 

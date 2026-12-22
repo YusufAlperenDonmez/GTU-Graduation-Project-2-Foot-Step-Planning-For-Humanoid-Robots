@@ -374,7 +374,7 @@ class Dashboard(QWidget):
         search.addRow("Algorithm", self.algorithm)
         self.budget = QSpinBox()
         self.budget.setRange(1, 500000)
-        self.budget.setValue(120000)
+        self.budget.setValue(200000)
         self.budget.valueChanged.connect(self.discard_result)
         search.addRow("Expansion budget", self.budget)
         self.run_button = self.button("Plan footsteps", self.run_plan)

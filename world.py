@@ -108,27 +108,58 @@ def legacy_world():
         tuple(float(value) for value in line.split(",")[1:])
         for line in lines if line.strip() and not line.lstrip().startswith("#")
     ]
-    return World("original", "Original benchmark", 20.0, (2, 2.2, 0), (4.2, 2.2, 0),
-                 make_objects("wall", rows))
+    # Preserve the source layout while fitting its 20 m coordinates into a 10 m preset.
+    scaled = [(x / 2, y / 2, length / 2, width / 2, yaw)
+              for x, y, length, width, yaw in rows]
+    return World("original", "Scaled original benchmark", 10.0, (1.0, 1.2, 0),
+                 (9.0, 4.2, 0), make_objects("wall", scaled))
 
 
 def presets():
+    # A narrow first bridge, two turns on larger platforms, then another bridge.
     stones = make_objects("stone", (
-        (0.48, 1.60, 0.96, 1.18), (2.74, 1.60, 0.92, 1.18),
-        (1.09, 1.49, 0.24, 0.23), (1.39, 1.72, 0.24, 0.23),
-        (1.69, 1.49, 0.24, 0.23), (1.99, 1.72, 0.24, 0.23),
-        (2.23, 1.49, 0.22, 0.23),
+        (0.75, 1.50, 1.50, 1.60), (3.15, 1.50, 1.10, 1.60),
+        (3.15, 5.00, 1.10, 1.10), (8.50, 5.00, 1.60, 1.10),
+        (8.50, 8.35, 1.80, 1.80),
+        *((1.60 + 0.30 * i, 1.40 + 0.20 * (i % 2), 0.26, 0.26) for i in range(5)),
+        *((3.10 + 0.20 * (i % 2), 2.40 + 0.30 * i, 0.26, 0.26) for i in range(8)),
+        *((3.90 + 0.30 * i, 4.90 + 0.20 * (i % 2), 0.26, 0.26) for i in range(13)),
+        *((8.40 + 0.20 * (i % 2), 5.70 + 0.30 * i, 0.26, 0.26) for i in range(7)),
+    )) + make_objects("wall", (
+        (0.75, 0.84, 0.65, 0.18), (8.05, 8.00, 0.18, 0.65),
+    )) + make_objects("low", (
+        (0.65, 1.98, 0.35, 0.16), (8.88, 8.05, 0.38, 0.18),
     ))
+
+    # Two approach baffles and one full-height divider with a 0.50 m gate.
     narrow = make_objects("wall", (
-        (1.5, 0.64, 0.44, 1.28), (1.5, 2.36, 0.44, 1.28),
+        (5.00, 2.375, 0.24, 4.75), (5.00, 7.625, 0.24, 4.75),
+        (2.35, 3.35, 0.22, 4.20), (3.25, 6.65, 1.90, 0.22),
+        (6.85, 3.35, 1.85, 0.22), (7.55, 6.70, 0.22, 4.00),
+    )) + make_objects("low", (
+        (1.35, 5.45, 0.45, 0.24), (8.65, 4.45, 0.55, 0.24),
     ))
+
+    # Isolated obstacles leave several routes, but interrupt the diagonal shortcut.
     sparse = make_objects("wall", (
-        (0.55, 1.82, 0.30, 0.32, 0.20), (1.25, 0.71, 0.30, 0.28, -0.25),
-        (1.73, 1.64, 0.32, 0.27, 0.28),
+        (1.70, 2.10, 0.45, 0.70, 0.22), (2.45, 3.55, 0.95, 0.22, -0.35),
+        (3.75, 2.00, 0.42, 0.75, -0.30), (3.65, 4.35, 0.70, 0.50, 0.30),
+        (5.05, 3.15, 0.28, 1.15, 0.24), (5.55, 5.35, 0.85, 0.35, -0.38),
+        (4.05, 6.50, 0.35, 0.95, 0.20), (6.80, 4.20, 0.55, 0.55, 0.40),
+        (7.25, 6.55, 0.30, 1.10, -0.20), (6.00, 8.05, 1.10, 0.25, 0.35),
+        (8.35, 7.95, 0.50, 0.75, 0.25), (2.10, 7.75, 0.65, 0.45, -0.25),
+    )) + make_objects("low", (
+        (2.95, 1.25, 0.50, 0.30), (4.70, 7.85, 0.55, 0.35),
+        (7.80, 2.70, 0.65, 0.25), (8.55, 5.30, 0.35, 0.55),
     ))
+
+    # The central U opens toward the start but is closed on the goal side.
     dead_end = make_objects("wall", (
-        (1.27, 1.10, 0.15, 0.87), (0.95, 0.71, 0.76, 0.15),
-        (0.95, 1.49, 0.76, 0.15),
+        (5.00, 5.00, 0.22, 2.00),
+        (4.25, 4.00, 1.72, 0.22), (4.25, 6.00, 1.72, 0.22),
+        (2.10, 2.65, 0.22, 3.70), (2.10, 7.45, 0.22, 2.70),
+        (7.95, 2.70, 2.10, 0.22), (7.95, 7.25, 2.10, 0.22),
+        (8.15, 4.25, 0.22, 1.25),
     ))
     # 10 × 10 m maze on a 1.25 m cell grid, with some walls removed to open alternative corridors.
     maze = make_objects("wall", (
@@ -143,10 +174,10 @@ def presets():
         (8.75, 8.75, 2.5, 0.2),
     ))
     return (
-        World("stones", "Stepping stones", 3.2, (0.65, 1.6, 0), (2.65, 1.6, 0), stones, True),
-        World("narrow", "Narrow passage", 3.0, (0.58, 1.5, 0), (2.48, 1.5, 0), narrow),
-        World("sparse", "Sparse obstacles", 2.2, (0.36, 1.18, 0), (1.92, 1.18, 0), sparse),
-        World("dead_end", "U-shaped dead end", 2.2, (0.32, 1.10, 0), (1.9, 1.10, 0), dead_end),
+        World("stones", "Stepping stones", 10.0, (0.55, 1.50, 0), (8.50, 8.60, 0), stones, True),
+        World("narrow", "Narrow passage", 10.0, (0.75, 5.00, 0), (9.20, 5.00, 0), narrow),
+        World("sparse", "Sparse obstacles", 10.0, (0.70, 0.80, 0), (9.10, 9.10, 0), sparse),
+        World("dead_end", "U-shaped dead end", 10.0, (0.70, 5.00, 0), (9.15, 5.00, 0), dead_end),
         World("maze", "Multi-corridor maze", 10.0, (0.6, 1.9, 0), (5.6, 6.9, 0), maze),
         legacy_world(),
     )

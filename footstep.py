@@ -411,7 +411,7 @@ PLANNERS = {
 }
 
 
-def plan(world, robot, start, goal, algorithm="A*", budget=120_000, cancelled=lambda: False,
+def plan(world, robot, start, goal, algorithm="A*", budget=200_000, cancelled=lambda: False,
          record=True):
     started = perf_counter()
     if budget < 1:
