@@ -18,23 +18,26 @@ class PlanningTests(TestCase):
         return plan(world, robot or self.robot, world.start, world.goal,
                     algorithm, budget=budget, record=record)
 
+    def assert_valid_plan(self, world, result):
+        graph = FootstepGraph(world, self.robot, world.goal)
+        self.assertIs(result.status, Status.FOUND)
+        self.assertIn(result.path[0], graph.initial(*world.start))
+        self.assertTrue(graph.is_goal(result.path[-1]))
+        cost = 0
+        for previous, following in zip(result.path, result.path[1:]):
+            self.assertNotEqual(previous.support_left, following.support_left)
+            edges = dict(graph.successors(previous))
+            self.assertIn(following, edges)
+            cost += edges[following]
+        self.assertAlmostEqual(result.cost, cost)
+
     def test_presets_return_valid_optimal_plans(self):
-        for world in (self.stones, self.narrow, self.sparse, self.dead_end, self.maze, self.original):
+        # The 10 x 10 m maze exceeds Dijkstra's default budget; it has its own test.
+        for world in (self.stones, self.narrow, self.sparse, self.dead_end, self.original):
             with self.subTest(world=world.key):
-                graph = FootstepGraph(world, self.robot, world.goal)
-                starts = graph.initial(*world.start)
                 results = [self.solve(world, algorithm=algorithm) for algorithm in PLANNERS]
                 for result in results:
-                    self.assertIs(result.status, Status.FOUND)
-                    self.assertIn(result.path[0], starts)
-                    self.assertTrue(graph.is_goal(result.path[-1]))
-                    cost = 0
-                    for previous, following in zip(result.path, result.path[1:]):
-                        self.assertNotEqual(previous.support_left, following.support_left)
-                        edges = dict(graph.successors(previous))
-                        self.assertIn(following, edges)
-                        cost += edges[following]
-                    self.assertAlmostEqual(result.cost, cost)
+                    self.assert_valid_plan(world, result)
                 self.assertAlmostEqual(results[0].cost, results[1].cost)
 
     def test_missing_stone_and_short_steps_report_no_path(self):
@@ -104,6 +107,23 @@ class PlanningTests(TestCase):
         self.assertEqual(dijkstra.path, ())
         self.assertEqual(len(astar.trace), astar.expanded)
         self.assertEqual(len(dijkstra.trace), dijkstra.expanded)
+    def test_maze_rewards_obstacle_penalties_under_equal_budgets(self):
+        budget = 26_000
+        results = {
+            algorithm: self.solve(self.maze, algorithm=algorithm, budget=budget, record=True)
+            for algorithm in ("A*", "Dijkstra", "A* + count + thickness")
+        }
+        for algorithm in ("A*", "Dijkstra"):
+            self.assertIs(results[algorithm].status, Status.LIMIT)
+            self.assertEqual(results[algorithm].expanded, budget)
+            self.assertEqual(results[algorithm].path, ())
+        guided = results["A* + count + thickness"]
+        self.assert_valid_plan(self.maze, guided)
+        for result in results.values():
+            self.assertEqual(len(result.trace), result.expanded)
+        optimal = self.solve(self.maze)
+        self.assert_valid_plan(self.maze, optimal)
+        self.assertLessEqual(optimal.cost, guided.cost)
 
     def test_invalid_input_and_cancellation_are_distinct(self):
         invalid = replace(self.narrow, start=(-1, 0, 0))
