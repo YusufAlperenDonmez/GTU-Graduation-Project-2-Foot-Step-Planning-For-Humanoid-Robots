@@ -25,6 +25,23 @@ The planner places oriented rectangular feet on a 10 cm grid with 30° heading i
 
 A goal is a target torso center and heading, with 16 cm and 15° tolerances. Starts are aligned to the stance grid. The cost is the distance traveled by the stance center plus 0.065 per transition. A* uses a lower bound on remaining distance and transition count. Both planners receive the same successor graph and expansion budget. Add an entry to `PLANNERS` in `footstep.py` to expose another search method in the dashboard.
 
+### Obstacle-aware A* variants
+
+Four extra planners add an obstacle penalty to the A* estimate. Rays run from the stance center to the goal (`obstacle_rays.py`, `obstacle_heuristics.py`):
+
+| Planner | Added cost |
+| --- | --- |
+| A* + obstacle count | One nominal footstep (forward reach + 0.065) for each wall or low obstacle the ray crosses |
+| A* + obstacle thickness | Length of the ray inside each obstacle |
+| A* + count + thickness | Both terms |
+| A* + robot-width corridor | Both terms over three rays: center, and left and right edges one half torso width away. An obstacle hit by several rays counts once, with its thickest chord |
+
+These penalties can overestimate, so the plans are not guaranteed optimal. Compare all planners on the presets with:
+
+```sh
+pixi run python benchmark.py --profile Standard --output docs/heuristic-benchmark.md
+```
+
 ## Robot profiles
 
 The saved profiles vary torso size, foot size and step reach. Short and long legs are modeled through forward and backward reach.
@@ -44,7 +61,7 @@ The saved profiles vary torso size, foot size and step reach. Short and long leg
 | Narrow passage | Set body length to 0.49 m and width to 0.52 m. The default passage becomes impassable. |
 | Sparse obstacles | Compare the goal-directed A* frontier with the larger Dijkstra frontier. |
 | U-shaped dead end | Watch how the searches explore near the closed end and route around the walls. |
-| Multi-corridor maze | With an expansion budget of **26,000**, A* finds a plan and Dijkstra reaches the budget. Increase the budget to compare their equal optimal costs. |
+| Multi-corridor maze | A 10 × 10 m maze with 25 walls. A* needs about 88,000 expansions and A* + count + thickness about 4,800. Dijkstra hits the limit even with a 500,000 budget. |
 | Original benchmark | The legacy obstacle layout is loaded from `obstacles.txt`. Set a new start and goal to try a longer run. |
 
 ## Open the worlds directly in Gazebo

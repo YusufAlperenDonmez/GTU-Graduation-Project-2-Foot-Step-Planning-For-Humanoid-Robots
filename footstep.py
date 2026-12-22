@@ -8,6 +8,7 @@ from itertools import count, product
 from math import ceil, cos, hypot, isfinite, pi, radians, sin
 from time import perf_counter
 
+from obstacle_heuristics import OBSTACLE_HEURISTICS, ObstaclePenalty
 from world import Box, EPSILON
 
 
@@ -383,7 +384,31 @@ def dijkstra(graph, starts, budget, cancelled, record, started):
     return best_first(graph, starts, lambda _: 0.0, budget, cancelled, record, started)
 
 
-PLANNERS = {"A*": astar, "Dijkstra": dijkstra}
+def obstacle_aware_astar(variant):
+    """A* whose distance estimate also charges for obstacles on the way to the goal."""
+
+    def search(graph, starts, budget, cancelled, record, started):
+        max_stride = graph.stride_bound(starts)
+        robot = graph.robot
+        # One nominal footstep: a full forward stride plus the per-step cost.
+        penalty = ObstaclePenalty(variant, graph.obstacles, graph.goal[:2],
+                                  step_cost=robot.forward + STEP_COST,
+                                  half_width=robot.body_width / 2)
+
+        def heuristic(stance):
+            x, y, _ = stance_pose(stance)
+            return graph.lower_bound(stance, max_stride) + penalty(x, y)
+
+        return best_first(graph, starts, heuristic, budget, cancelled, record, started)
+
+    return search
+
+
+PLANNERS = {
+    "A*": astar,
+    "Dijkstra": dijkstra,
+    **{name: obstacle_aware_astar(variant) for name, variant in OBSTACLE_HEURISTICS.items()},
+}
 
 
 def plan(world, robot, start, goal, algorithm="A*", budget=120_000, cancelled=lambda: False,
