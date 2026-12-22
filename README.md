@@ -60,10 +60,12 @@ The saved profiles vary torso size, foot size and step reach. Short and long leg
 All six presets are 10 × 10 m. The default expansion budget is 200,000; Dijkstra may reach it on the longer maps.
 
 See [the preset map overview](docs/presets-overview.png) for the obstacle layouts and suggested start/goal positions.
+| Original benchmark | The legacy obstacle layout is loaded from `obstacles.txt`. Set a new start and goal to try a longer run. |
+| Cluttered comparison | Use **Standard**, the preset start and goal, and the default budget. Enable **Show planned footprints**. With 12 obstacles, A* and Dijkstra each choose three landing positions absent from the other plan. Both plans have eight steps and a cost of about 2.578. |
 
 ## Open the worlds directly in Gazebo
 
-Choose an exported file, or write all six presets from the command line:
+Choose an exported file, or write all presets from the command line:
 
 ```sh
 pixi run python main.py --export-presets /tmp/footstep-worlds
